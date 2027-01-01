@@ -1,0 +1,719 @@
+// End to end: real Supabase Auth, PostgreSQL, Redis and h4-server, synthetic users only.
+// Needs `pnpm install`, `docker compose -f docker/compose.dev.yml up -d --wait postgres`, `cargo build -p h4-server`,
+// and docker, openssl, redis-server and redis-cli on PATH.
+import { spawn, execFileSync } from "node:child_process";
+import { generateKeyPairSync, randomBytes, createHmac, createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { once } from "node:events";
+import { request } from "node:https";
+import { connect, createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import assert from "node:assert/strict";
+import { LOCATION_ERRORS, NEARBY_ERRORS } from "../packages/contracts/src/index.ts";
+import { findNearbyProviders, sendLocation } from "../packages/sdk/src/index.ts";
+
+const PG = process.env.H4_TEST_PG_CONTAINER ?? "h4-dev-postgres-1";
+const NETWORK = process.env.H4_TEST_DOCKER_NETWORK ?? "h4-dev_default";
+const PG_PORT = process.env.H4_TEST_PG_PORT ?? "55432";
+const AUTH_IMAGE =
+  "supabase/gotrue:v2.201.0@sha256:49df576762d43ec091612436171f39c22afc7f890252405f040541fbeaa3de0b";
+const PROPOSED = "supabase/proposed/20261231000000_h4_provider_authorization";
+
+const run = randomBytes(4).toString("hex");
+const db = "h4_auth_" + run;
+const apiRole = "h4_api_" + run;
+// Roles are cluster-wide, so each run gets its own and never changes a shared password.
+const authRole = "h4_gotrue_" + run;
+const authContainer = "h4-auth-" + run;
+const password = () => randomBytes(18).toString("hex");
+const apiPassword = password();
+const authDbPassword = password();
+const jwtSecret = password();
+// Product backend keys: the server is given only their hashes.
+const PRODUCTS = ["bhive", "recon"];
+const productKey = Object.fromEntries(PRODUCTS.map((p) => [p, randomBytes(32).toString("hex")]));
+const coverageRole = (product) => `h4_cov_${product}_${run}`;
+const coveragePassword = password();
+
+mkdirSync("target", { recursive: true });
+const dir = mkdtempSync("target/h4-");
+
+function psql(sql, database = db, options = {}) {
+  return execFileSync(
+    "docker",
+    [
+      ...["exec", "-i", PG, "psql", "-XqtA", "-U", "h4_admin", "-d", database],
+      ...["-v", "ON_ERROR_STOP=1"],
+    ],
+    { input: sql, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], ...options },
+  ).trim();
+}
+const denied = (role, sql) =>
+  assert.throws(() => psql(`set role ${role}; ${sql}`), /permission denied/, `${role}: ${sql}`);
+const redisCli = (...args) =>
+  execFileSync("redis-cli", ["-s", dir + "/redis.sock", ...args])
+    .toString()
+    .trim();
+const positionStored = (product, ref) =>
+  redisCli("HEXISTS", `h4:v2:{${product}}:p:${ref}`, "lat") === "1";
+async function positionRemoved(product, ref) {
+  for (let i = 0; i < 300 && positionStored(product, ref); i++) await delay(20);
+  assert.equal(positionStored(product, ref), false, "position was not removed");
+}
+
+async function freePort() {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  probe.close();
+  return port;
+}
+
+const keys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+const signingJwk = {
+  ...keys.privateKey.export({ format: "jwk" }),
+  kid: "local-es256",
+  alg: "ES256",
+  use: "sig",
+  key_ops: ["sign", "verify"],
+};
+let issuer, redis, server, proxy;
+// Sits between the server and PostgreSQL so a database that goes silent, without closing, can be simulated.
+let databaseSilent = false;
+const sockets = new Set();
+async function startProxy() {
+  proxy = createServer((client) => {
+    const upstream = connect(Number(PG_PORT), "127.0.0.1");
+    for (const [from, to] of [
+      [client, upstream],
+      [upstream, client],
+    ]) {
+      sockets.add(from);
+      from.on("data", (chunk) => databaseSilent || to.write(chunk));
+      from.on("error", () => to.destroy());
+      from.on("close", () => to.destroy());
+    }
+  }).listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  return proxy.address().port;
+}
+
+async function auth(path, body, token) {
+  const response = await fetch(issuer + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token && { Authorization: "Bearer " + token }),
+    },
+    body: JSON.stringify(body ?? {}),
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.ok(response.ok, `auth ${path} returned ${response.status}`);
+  return response.status === 204 ? {} : response.json();
+}
+async function signUp(name) {
+  const credentials = { email: `${name}-${run}@example.invalid`, password: password() };
+  const session = await auth("/signup", credentials);
+  return { id: session.user.id, token: session.access_token, credentials };
+}
+async function signIn(user) {
+  user.token = (await auth("/token?grant_type=password", user.credentials)).access_token;
+}
+
+// Written exactly as a product backend would: through its own role, into its own schema.
+const asBackend = (schema, sql) => psql(`set role ${schema}_backend; ${sql}`);
+const grantAll = (schema, user, ref) =>
+  asBackend(
+    schema,
+    `insert into ${schema}.h4_providers (user_id, provider_ref, capacity) values ('${user.id}', '${ref}', 2);
+     insert into ${schema}.h4_duty_sessions (user_id, ends_at) values ('${user.id}', now() + interval '1 hour');
+     insert into ${schema}.h4_location_consents (user_id, policy_version, expires_at)
+       values ('${user.id}', 'test-1', now() + interval '1 hour');`,
+  );
+const consent = (schema, user, lifetime) =>
+  asBackend(
+    schema,
+    `insert into ${schema}.h4_location_consents (user_id, policy_version, expires_at)
+       values ('${user.id}', 'test-1', now() + interval '${lifetime}')`,
+  );
+const revokeConsent = (schema, user) =>
+  asBackend(
+    schema,
+    `update ${schema}.h4_location_consents set revoked_at = now()
+       where user_id = '${user.id}' and revoked_at is null`,
+  );
+
+try {
+  // A new container restarts PostgreSQL once; only the final server listens on TCP.
+  for (let i = 0; ; i++) {
+    try {
+      execFileSync("docker", ["exec", PG, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "h4_admin"]);
+      break;
+    } catch (error) {
+      if (i === 150) throw error;
+      await delay(200);
+    }
+  }
+  psql(`create database ${db}`, "postgres");
+  psql(`alter database ${db} set search_path = public, extensions`, "postgres");
+  psql(readFileSync("tests/sql/bootstrap_supabase_roles.sql", "utf8"));
+  // The roles and schema that a Supabase database provides before Auth runs its own migrations.
+  psql(`do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'postgres') then create role postgres nologin; end if;
+        end $$;
+        create role ${authRole} login noinherit createrole password '${authDbPassword}';
+        create schema auth authorization ${authRole};
+        alter role ${authRole} in database ${db} set search_path = auth;
+        grant create on database ${db} to ${authRole};`);
+
+  const port = await freePort();
+  issuer = `http://127.0.0.1:${port}`;
+  const env = {
+    API_EXTERNAL_URL: issuer,
+    GOTRUE_API_HOST: "0.0.0.0",
+    GOTRUE_API_PORT: "9999",
+    GOTRUE_SITE_URL: "http://127.0.0.1:3000",
+    GOTRUE_DB_DRIVER: "postgres",
+    DATABASE_URL: `postgres://${authRole}:${authDbPassword}@postgres:5432/${db}`,
+    GOTRUE_JWT_SECRET: jwtSecret,
+    GOTRUE_JWT_KEYS: JSON.stringify([signingJwk]),
+    GOTRUE_JWT_ISSUER: issuer,
+    GOTRUE_JWT_AUD: "authenticated",
+    GOTRUE_JWT_DEFAULT_GROUP_NAME: "authenticated",
+    GOTRUE_JWT_EXP: "600",
+    GOTRUE_MAILER_AUTOCONFIRM: "true",
+    GOTRUE_EXTERNAL_EMAIL_ENABLED: "true",
+  };
+  execFileSync("docker", [
+    ...["run", "-d", "--name", authContainer, "--network", NETWORK],
+    ...["-p", `127.0.0.1:${port}:9999`],
+    ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+    AUTH_IMAGE,
+  ]);
+  for (let i = 0; ; i++) {
+    const healthy = await fetch(issuer + "/health").then(
+      (r) => r.ok,
+      () => false,
+    );
+    if (healthy) break;
+    if (i === 150) {
+      execFileSync("docker", ["logs", "--tail", "20", authContainer], { stdio: "inherit" });
+      assert.fail("Supabase Auth did not start");
+    }
+    await delay(200);
+  }
+
+  for (const file of readdirSync("supabase/migrations").sort())
+    psql(readFileSync("supabase/migrations/" + file, "utf8"));
+  const up = readFileSync(PROPOSED + ".sql", "utf8");
+  psql(up);
+  psql(readFileSync(PROPOSED + ".down.sql", "utf8"));
+  assert.equal(psql("select to_regclass('bhive.h4_providers') is null"), "t");
+  psql(up);
+  console.log("ok migration apply, rollback, reapply");
+  // Without these, revocation stalls once history is large (found by review with 1.9M rows).
+  assert.equal(
+    psql("select count(*) from pg_indexes where indexdef like '%.h4\\_%(user_id, id DESC)'"),
+    "4",
+  );
+
+  psql(`create role ${apiRole} login password '${apiPassword}'; grant h4_authz to ${apiRole}`);
+  for (const table of [
+    "bhive.h4_providers",
+    "recon.h4_location_consents",
+    "h4.provider_state",
+    "h4.provider_changes",
+    "auth.users",
+  ])
+    denied(apiRole, `select * from ${table}`);
+  const lookup = "select h4.provider_visible('BHIVE', 'x')";
+  for (const role of ["h4_bhive_runtime", "authenticated", "anon", "bhive_backend"]) {
+    denied(role, lookup);
+    denied(role, "select * from h4.pending_provider_changes()");
+    denied(role, "select h4.ack_provider_changes(array[1]::bigint[])");
+  }
+  denied("bhive_backend", "select * from recon.h4_providers");
+  denied("recon_backend", "select * from bhive.h4_providers");
+  denied("bhive_backend", "delete from bhive.h4_location_consents");
+  denied("authenticated", "select * from bhive.h4_providers");
+  console.log("ok least privilege");
+
+  // Each product's coverage login holds that product's runtime role and nothing else.
+  for (const product of PRODUCTS) {
+    psql(`create role ${coverageRole(product)} login noinherit password '${coveragePassword}';
+          grant h4_${product}_runtime to ${coverageRole(product)}`);
+    psql(`insert into h4.geo_markets (product_id, id, name, timezone, enabled)
+            values ('${product.toUpperCase()}', 'sfl', 'synthetic', 'UTC', true);
+          insert into h4.geo_service_areas (product_id, market_id, area, enabled)
+            values ('${product.toUpperCase()}', 'sfl', ST_GeogFromText(
+              'SRID=4326;MULTIPOLYGON(((-80.2 26.0,-80.0 26.0,-80.0 26.2,-80.2 26.2,-80.2 26.0)))'), true)`);
+    denied(coverageRole(product), "select h4.provider_visible('BHIVE', 'x')");
+  }
+
+  execFileSync(
+    "openssl",
+    [
+      ...["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost"],
+      ...["-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "key.pem", "-out", "cert.pem"],
+    ],
+    { cwd: dir, stdio: "ignore" },
+  );
+  redis = spawn(
+    "redis-server",
+    ["--port", "0", "--unixsocket", "redis.sock", "--save", "", "--appendonly", "no"],
+    { cwd: dir, stdio: "ignore" },
+  );
+  for (let i = 0; i < 100 && !existsSync(dir + "/redis.sock"); i++) await delay(20);
+  const proxyPort = await startProxy();
+  const nearbyEnv = Object.fromEntries(
+    PRODUCTS.flatMap((product) => [
+      [
+        `H4_${product.toUpperCase()}_KEY_SHA256`,
+        createHash("sha256").update(productKey[product]).digest("hex"),
+      ],
+      [
+        `H4_${product.toUpperCase()}_COVERAGE_DATABASE_URL`,
+        `postgres://${coverageRole(product)}:${coveragePassword}@127.0.0.1:${proxyPort}/${db}`,
+      ],
+    ]),
+  );
+  let serverLog = "";
+  server = spawn("target/debug/h4-server", [], {
+    env: {
+      ...nearbyEnv,
+      ...process.env,
+      H4_ENV: "local",
+      H4_ENABLE_LOCAL_INGEST: "1",
+      H4_LOCAL_DIR: dir,
+      H4_AUTH_ISSUER: issuer,
+      H4_DATABASE_URL: `postgres://${apiRole}:${apiPassword}@127.0.0.1:${proxyPort}/${db}`,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  server.stderr.on("data", (chunk) => {
+    serverLog += chunk;
+    process.stderr.write(chunk);
+  });
+  const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+  const origin = line.toString().trim();
+  server.stdout.on("data", (chunk) => (serverLog += chunk));
+
+  const fix = () => ({
+    lat: 26.1224,
+    lng: -80.1373,
+    observed_at: new Date().toISOString(),
+    accuracy_m: 5,
+  });
+  async function send(token, body, product) {
+    const req = request(`${origin}/v1/${product}/locations`, {
+      method: "POST",
+      ca: readFileSync(dir + "/cert.pem"),
+      signal: AbortSignal.timeout(6000),
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    });
+    req.end(JSON.stringify(body));
+    const [res] = await once(req, "response");
+    if (res.statusCode === 404) return { status: 404 };
+    let text = "";
+    for await (const chunk of res) text += chunk;
+    assert.ok(res.statusCode === 200 || res.statusCode in LOCATION_ERRORS, `status ${res.statusCode}`);
+    const data = JSON.parse(text);
+    assert.equal(data.request_id, res.headers["x-request-id"]);
+    assert.deepEqual(
+      Object.keys(data).sort(),
+      res.statusCode === 200 ? ["accepted", "request_id"] : ["request_id"],
+    );
+    if (res.statusCode === 429) assert.equal(res.headers["retry-after"], "2");
+    return { status: res.statusCode, accepted: data.accepted };
+  }
+  // Paced under the local limits: failures refill every two seconds, updates every second.
+  async function expect(status, user, body = fix(), product = user.product ?? "bhive") {
+    await delay(status === 200 ? 1100 : 2100);
+    const result = await send(typeof user === "string" ? user : user.token, body, product);
+    assert.equal(result.status, status);
+    return result.accepted;
+  }
+
+  const driver = await signUp("driver");
+  const operator = { ...(await signUp("operator")), product: "recon" };
+
+  const [head, payload] = driver.token.split(".");
+  await expect(401, `${head}.${payload}.${"A".repeat(86)}`);
+  const shared = [{ alg: "HS256", typ: "JWT" }, JSON.parse(Buffer.from(payload, "base64url"))]
+    .map((x) => Buffer.from(JSON.stringify(x)).toString("base64url"))
+    .join(".");
+  await expect(401, shared + "." + createHmac("sha256", jwtSecret).update(shared).digest("base64url"));
+  console.log("ok forged and symmetric-key tokens are rejected");
+
+  await expect(403, driver);
+  asBackend("bhive", `insert into bhive.h4_providers (user_id, provider_ref) values ('${driver.id}', 'driver-1')`);
+  await expect(403, driver);
+  asBackend(
+    "bhive",
+    `insert into bhive.h4_duty_sessions (user_id, ends_at) values ('${driver.id}', now() + interval '1 hour')`,
+  );
+  await expect(403, driver);
+  consent("bhive", driver, "1 hour");
+  const first = fix();
+  assert.equal(await expect(200, driver, first), true);
+  assert.equal(await expect(200, driver, first), false);
+  assert.equal(positionStored("BHIVE", "driver-1"), true);
+  assert.equal(positionStored("RECON", "driver-1"), false);
+  console.log("ok a signed-in user needs membership, duty and consent");
+
+  await expect(422, driver, { ...fix(), product: "RECON" });
+  await expect(413, driver, { padding: "x".repeat(2050) });
+
+  const newest = (table) => `(select max(id) from bhive.${table} where user_id = '${driver.id}')`;
+  const cases = [
+    ["consent revoked", () => revokeConsent("bhive", driver), () => consent("bhive", driver, "1 hour")],
+    [
+      "newest of two consents revoked",
+      () => {
+        consent("bhive", driver, "2 hours");
+        asBackend(
+          "bhive",
+          `update bhive.h4_location_consents set revoked_at = now() where id = ${newest("h4_location_consents")}`,
+        );
+      },
+      () => consent("bhive", driver, "1 hour"),
+    ],
+    [
+      "duty ended",
+      () => asBackend("bhive", `update bhive.h4_duty_sessions set ended_at = now() where user_id = '${driver.id}'`),
+      () =>
+        asBackend(
+          "bhive",
+          `insert into bhive.h4_duty_sessions (user_id, ends_at) values ('${driver.id}', now() + interval '1 hour')`,
+        ),
+    ],
+    [
+      "provider suspended",
+      () => asBackend("bhive", `update bhive.h4_providers set status = 'suspended' where user_id = '${driver.id}'`),
+      () => asBackend("bhive", `update bhive.h4_providers set status = 'active' where user_id = '${driver.id}'`),
+    ],
+    [
+      "capacity zero",
+      () => asBackend("bhive", `update bhive.h4_providers set capacity = 0 where user_id = '${driver.id}'`),
+      () => asBackend("bhive", `update bhive.h4_providers set capacity = 2 where user_id = '${driver.id}'`),
+    ],
+  ];
+  for (const [name, revoke, restore] of cases) {
+    assert.equal(positionStored("BHIVE", "driver-1"), true, name);
+    revoke();
+    await positionRemoved("BHIVE", "driver-1");
+    await expect(403, driver);
+    assert.equal(positionStored("BHIVE", "driver-1"), false, name);
+    restore();
+    assert.equal(await expect(200, driver), true, name);
+    console.log(`ok ${name}: position deleted and next write denied`);
+  }
+
+  revokeConsent("bhive", driver);
+  consent("bhive", driver, "4 seconds");
+  assert.equal(await expect(200, driver), true);
+  await delay(3000);
+  await expect(403, driver);
+  assert.equal(psql("select h4.provider_visible('BHIVE', 'driver-1')"), "f");
+  consent("bhive", driver, "1 hour");
+  console.log("ok expired consent denies writes and reads");
+
+  assert.equal(await expect(200, driver), true);
+  await auth("/logout", {}, driver.token);
+  await expect(403, driver);
+  assert.equal(psql("select h4.provider_visible('BHIVE', 'driver-1')"), "f");
+  await signIn(driver);
+  assert.equal(await expect(200, driver), true);
+  console.log("ok sign-out denies the still-unexpired token");
+
+  psql(`update auth.users set banned_until = now() + interval '1 hour' where id = '${driver.id}'`);
+  await expect(403, driver);
+  psql(`update auth.users set banned_until = null where id = '${driver.id}'`);
+  console.log("ok banned user is denied");
+
+  grantAll("recon", operator, "op-1");
+  assert.equal(await expect(200, operator), true);
+  assert.equal(positionStored("RECON", "op-1"), true);
+  assert.equal(positionStored("BHIVE", "op-1"), false);
+  await expect(403, operator, fix(), "bhive");
+  await expect(404, operator, fix(), "unknown");
+  console.log("ok a membership in one product grants nothing in the other");
+
+  // One person in both products: each has its own membership, consent, position and visibility.
+  const visible = (product, ref) => psql(`select h4.provider_visible('${product}', '${ref}')`);
+  grantAll("bhive", operator, "op-1");
+  assert.equal(await expect(200, operator, fix(), "bhive"), true);
+  assert.equal(await expect(200, operator), true);
+  assert.equal(positionStored("BHIVE", "op-1"), true);
+  assert.equal(positionStored("RECON", "op-1"), true);
+  revokeConsent("bhive", operator);
+  await positionRemoved("BHIVE", "op-1");
+  assert.equal(positionStored("RECON", "op-1"), true);
+  assert.equal(visible("BHIVE", "op-1"), "f");
+  assert.equal(visible("RECON", "op-1"), "t");
+  await expect(403, operator, fix(), "bhive");
+  assert.equal(await expect(200, operator), true);
+  consent("bhive", operator, "1 hour");
+  assert.equal(await expect(200, operator, fix(), "bhive"), true);
+  asBackend("recon", `update recon.h4_providers set status = 'suspended' where user_id = '${operator.id}'`);
+  await positionRemoved("RECON", "op-1");
+  assert.equal(positionStored("BHIVE", "op-1"), true);
+  assert.equal(visible("BHIVE", "op-1"), "t");
+  console.log("ok one person in both products is consented and revoked separately");
+
+  // A revocation queued behind a bulk update must still be applied well inside the 60 s expiry.
+  assert.equal(await expect(200, driver), true);
+  psql(`begin;
+        insert into h4.provider_changes (product, provider_ref)
+          select 'BHIVE', 'bulk-' || n from generate_series(1, 3000) n;
+        update bhive.h4_location_consents set revoked_at = now() where user_id = '${driver.id}';
+        notify h4_provider_changed;
+        commit;`);
+  const queued = Date.now();
+  await positionRemoved("BHIVE", "driver-1");
+  console.log(`   applied after ${Date.now() - queued} ms`);
+  assert.ok(Date.now() - queued < 5000, "a backlog delayed the revocation");
+  consent("bhive", driver, "1 hour");
+  console.log("ok a revocation behind 3000 queued changes is applied within 5 s");
+
+  assert.equal(await expect(200, driver), true);
+  psql(`alter role ${apiRole} nologin;
+        select pg_terminate_backend(pid) from pg_stat_activity where usename = '${apiRole}'`);
+  await expect(503, driver);
+  revokeConsent("bhive", driver);
+  assert.equal(positionStored("BHIVE", "driver-1"), true);
+  psql(`alter role ${apiRole} login`);
+  await delay(7000);
+  assert.equal(positionStored("BHIVE", "driver-1"), false, "a revocation made during the outage was lost");
+  consent("bhive", driver, "1 hour");
+  assert.equal(await expect(200, driver), true);
+  console.log("ok database outage fails closed and a revocation made during it is applied");
+
+  databaseSilent = true;
+  await expect(503, driver);
+  databaseSilent = false;
+  await delay(5000);
+  assert.equal(await expect(200, driver), true);
+  revokeConsent("bhive", driver);
+  await positionRemoved("BHIVE", "driver-1");
+  console.log("ok a silent database times out and the server recovers");
+
+  // The SDK with Node's own fetch, which still verifies the certificate: it only has to know it.
+  setDefaultCACertificates([...getCACertificates("default"), readFileSync(dir + "/cert.pem", "utf8")]);
+  const sdk = async (token, location = fix(), product = "bhive") => {
+    const { requestId, ...result } = await sendLocation({
+      baseUrl: origin,
+      product,
+      token,
+      location,
+    });
+    assert.match(requestId, /^[0-9a-f-]{36}$/);
+    return result;
+  };
+  const refused = (status, error) => ({ ok: false, status, error });
+  await delay(2100);
+  assert.deepEqual(await sdk(driver.token), refused(403, "forbidden"));
+  await delay(2100);
+  assert.deepEqual(await sdk("junk"), refused(401, "unauthorized"));
+  consent("bhive", driver, "1 hour");
+  await delay(1100);
+  const sent = fix();
+  assert.deepEqual(await sdk(driver.token, sent), { ok: true, accepted: true });
+  await delay(1100);
+  assert.deepEqual(await sdk(driver.token, sent), { ok: true, accepted: false });
+  await delay(1100);
+  const stale = { ...fix(), observed_at: new Date(Date.now() - 120_000).toISOString() };
+  assert.deepEqual(await sdk(driver.token, stale), refused(422, "invalid_observation"));
+  asBackend("recon", `update recon.h4_providers set status = 'active' where user_id = '${operator.id}'`);
+  await delay(1100);
+  assert.deepEqual(await sdk(operator.token, fix(), "recon"), { ok: true, accepted: true });
+  await delay(5100);
+  let result;
+  let admitted = 0;
+  while ((result = await sdk(driver.token)).ok) assert.ok(++admitted <= 10, "never throttled");
+  assert.ok(admitted >= 5, `throttled after only ${admitted}`);
+  assert.deepEqual(result, { ...refused(429, "throttled"), retryAfterSeconds: 2 });
+  console.log("ok SDK: accepted, duplicate, denied, invalid and throttled");
+
+  // Refusals the SDK cannot provoke, so the contract's statuses are checked directly.
+  for (const [status, suffix, type] of [
+    [400, "?debug=1", "application/json"],
+    [415, "", "application/json; charset=utf-8"],
+  ]) {
+    const response = await fetch(`${origin}/v1/bhive/locations${suffix}`, {
+      method: "POST",
+      headers: { "Content-Type": type },
+      body: "{}",
+    });
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).request_id, response.headers.get("x-request-id"));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+  console.log("ok query strings and other content types are refused");
+
+  // The bare JSON array form, which serde alone would accept, is refused.
+  await delay(5100);
+  consent("bhive", driver, "1 hour");
+  await expect(200, driver);
+  const array = fix();
+  await expect(422, driver, [array.lat, array.lng, array.accuracy_m, new Date().toISOString()]);
+  console.log("ok a location sent as a bare array is refused");
+
+  // --- Who is nearby ---
+  await delay(2100);
+  asBackend("recon", `update recon.h4_providers set status = 'active' where user_id = '${operator.id}'`);
+  const far = await signUp("far");
+  grantAll("bhive", far, "far-1");
+  assert.equal(await expect(200, far, { ...fix(), lat: 26.14 }), true);
+  assert.equal(await expect(200, driver), true);
+  assert.equal(await expect(200, operator, fix(), "recon"), true);
+  assert.equal(await expect(200, operator, { ...fix(), lat: 26.1225 }, "bhive"), true);
+
+  const here = { lat: 26.1224, lng: -80.1373, radius_m: 5000 };
+  async function raw(path, credential, body, headers = {}) {
+    const response = await fetch(origin + path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(credential && { Authorization: "Bearer " + credential }),
+        ...headers,
+      },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await response.json();
+    assert.equal(data.request_id, response.headers.get("x-request-id"));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    if (response.status !== 200) {
+      assert.ok(response.status in NEARBY_ERRORS || response.status in LOCATION_ERRORS);
+      assert.deepEqual(Object.keys(data), ["request_id"]);
+    }
+    return { status: response.status, data };
+  }
+  const path = (product) => `/v1/${product}/providers/nearby`;
+  const ask = async (query = here, product = "bhive") => {
+    const { requestId, ...result } = await findNearbyProviders({
+      baseUrl: origin,
+      product,
+      key: productKey[product],
+      query,
+    });
+    assert.match(requestId, /^[0-9a-f-]{36}$/);
+    return result;
+  };
+  const found = (providers, truncated = false) => ({
+    ok: true,
+    outcome: "found",
+    providers,
+    truncated,
+  });
+  assert.deepEqual(await ask(), found(["driver-1", "op-1", "far-1"]));
+  assert.deepEqual(await ask({ ...here, limit: 2 }), found(["driver-1", "op-1"], true));
+  assert.deepEqual(await ask({ ...here, radius_m: 500 }), found(["driver-1", "op-1"]));
+  assert.deepEqual(await ask(here, "recon"), found(["op-1"]));
+  assert.deepEqual(await ask({ ...here, lat: 26.19, radius_m: 100 }), found([]));
+  assert.deepEqual(await ask({ ...here, lat: 27 }), { ok: true, outcome: "outside_coverage" });
+  const { data } = await raw(path("bhive"), productKey.bhive, here);
+  assert.deepEqual(Object.keys(data).sort(), ["outcome", "providers", "request_id", "truncated"]);
+  console.log("ok nearby: ranked, limited, per product, no positions; outside coverage is distinct");
+
+  await delay(5000);
+  for (const [status, credential, product] of [
+    [401, productKey.recon, "bhive"],
+    [401, productKey.bhive, "recon"],
+    [401, driver.token, "bhive"],
+  ]) {
+    await delay(2100);
+    assert.equal((await raw(path(product), credential, here)).status, status);
+  }
+  await delay(2100);
+  await expect(401, productKey.bhive, fix(), "bhive");
+  console.log("ok a key works only for its product; user tokens and keys are not interchangeable");
+
+  await delay(5000);
+  for (const body of [
+    { ...here, product: "RECON" },
+    { ...here, radius_m: 50_001 },
+    { ...here, radius_m: 0 },
+    { ...here, limit: 0 },
+    { ...here, limit: 501 },
+    { ...here, lat: 91 },
+    [here.lat, here.lng, here.radius_m],
+  ])
+    assert.equal((await raw(path("bhive"), productKey.bhive, body)).status, 422, JSON.stringify(body));
+  await delay(5000);
+  assert.equal((await raw(path("bhive") + "?a=1", productKey.bhive, here)).status, 400);
+  assert.equal(
+    (await raw(path("bhive"), productKey.bhive, here, { "Content-Type": "text/plain" })).status,
+    415,
+  );
+  assert.equal((await raw(path("bhive"), productKey.bhive, "x".repeat(2050))).status, 413);
+  console.log("ok nearby: invalid requests are refused");
+
+  // Sign-out leaves the position stored, so only the visibility check can hide it.
+  await delay(5000);
+  await auth("/logout", {}, far.token);
+  assert.equal(positionStored("BHIVE", "far-1"), true);
+  assert.deepEqual(await ask(), found(["driver-1", "op-1"]));
+  console.log("ok a signed-out provider is hidden while the position is still stored");
+
+  assert.equal(await expect(200, driver), true);
+  revokeConsent("bhive", driver);
+  assert.deepEqual(await ask(), found(["op-1"]));
+  await positionRemoved("BHIVE", "driver-1");
+  asBackend("bhive", `update bhive.h4_duty_sessions set ended_at = now() where user_id = '${operator.id}'`);
+  assert.deepEqual(await ask(), found([]));
+  assert.deepEqual(await ask(here, "recon"), found(["op-1"]));
+  console.log("ok revoked consent and ended duty remove a provider from the results");
+
+  await delay(3000);
+  psql(`revoke h4_bhive_runtime from ${coverageRole("bhive")};
+        select pg_terminate_backend(pid) from pg_stat_activity where usename = '${coverageRole("bhive")}'`);
+  assert.deepEqual(await ask(), { ok: false, status: 503, error: "unavailable" });
+  psql(`grant h4_bhive_runtime to ${coverageRole("bhive")}`);
+  psql(`revoke execute on function h4.provider_visible(text, text) from h4_authz`);
+  assert.equal(await expect(200, operator, fix(), "recon"), true);
+  assert.deepEqual(await ask(here, "recon"), { ok: false, status: 503, error: "unavailable" });
+  psql(`grant execute on function h4.provider_visible(text, text) to h4_authz`);
+  assert.deepEqual(await ask(here, "recon"), found(["op-1"]));
+  console.log("ok unknown coverage or authorization is unavailable, not an empty list");
+
+  let last;
+  let searches = 0;
+  while ((last = await ask()).ok) assert.ok(++searches <= 20, "never throttled");
+  assert.deepEqual(last, { ok: false, status: 429, error: "throttled", retryAfterSeconds: 2 });
+  console.log("ok nearby searches are rate limited");
+
+  for (const secret of [...Object.values(productKey), driver.token, "26.1224", "-80.1373"])
+    assert.ok(!serverLog.includes(secret), "the server log holds a secret or a position");
+  console.log("ok the server log holds no key, token or coordinate");
+
+  const burst = [];
+  for (let i = 0; i < 5; i++) burst.push((await send("junk", fix(), "bhive")).status);
+  assert.ok(burst.includes(429), "failed authentication is not throttled");
+  console.log("HTTPS ingestion with Supabase Auth passed");
+} finally {
+  for (const child of [server, redis])
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      const done = once(child, "exit");
+      child.kill();
+      await done;
+    }
+  const attempt = (action) => {
+    try {
+      action();
+    } catch (error) {
+      console.error("cleanup failed:", error.message.split("\n")[0]);
+    }
+  };
+  attempt(() => execFileSync("docker", ["rm", "-f", authContainer], { stdio: "ignore" }));
+  attempt(() => psql(`drop database if exists ${db} with (force)`, "postgres"));
+  attempt(() => psql(`drop role if exists ${apiRole}`, "postgres"));
+  attempt(() => psql(`drop role if exists ${authRole}`, "postgres"));
+  for (const product of PRODUCTS)
+    attempt(() => psql(`drop role if exists ${coverageRole(product)}`, "postgres"));
+  proxy?.close();
+  for (const socket of sockets) socket.destroy();
+  rmSync(dir, { recursive: true, force: true });
+}

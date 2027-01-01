@@ -1,0 +1,27 @@
+# Local-only, disposable H4 development stack. Never expose these ports beyond 127.0.0.1.
+# Credentials below are throwaway local values, not secrets; override via env if desired.
+name: h4-dev
+services:
+  postgres:
+    image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6  # PG 17.5 / PostGIS 3.5.2 as tested
+    environment:
+      POSTGRES_USER: h4_admin
+      POSTGRES_PASSWORD: ${H4_LOCAL_PG_PASSWORD:-h4_local_dev_only}
+      POSTGRES_DB: h4_dev
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U h4_admin -d h4_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7.4-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499  # Redis 7.4.11 as tested
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20

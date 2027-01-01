@@ -1,0 +1,17 @@
+[package]
+name = "h4-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+[lints]
+workspace = true
+
+[dependencies]
+h4-auth = { path = "../auth" }
+h4-core = { path = "../core" }
+h4-geo = { path = "../geo" }
+tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
+tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
+redis = { version = "1", default-features = false }

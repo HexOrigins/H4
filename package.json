@@ -1,0 +1,25 @@
+{
+  "name": "h4-workspace",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": "26.15.1"
+  },
+  "packageManager": "pnpm@12.31.0",
+  "scripts": {
+    "check": "pnpm run format:check && pnpm run lint && pnpm run typecheck",
+    "test": "node --test apps/cli/src/main.test.ts packages/sdk/src/index.test.ts scripts/check-scaffold.test.ts",
+    "build": "tsc --noEmit -p tsconfig.base.json",
+    "dev:cli": "node apps/cli/src/main.ts",
+    "format:check": "oxfmt --check apps/cli/src packages/sdk/src scripts/check-scaffold.test.ts",
+    "lint": "oxlint --deny-warnings apps/cli/src packages/contracts/src packages/sdk/src scripts/check-scaffold.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.base.json"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2",
+    "@types/node": "26.0.0",
+    "oxlint": "1.100.0",
+    "oxfmt": "0.85.0"
+  }
+}

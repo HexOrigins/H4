@@ -1,0 +1,67 @@
+use crate::{keys::Keys, limits::Limits};
+use h4_adapters::{Directory, Error, LiveStore, Outcome};
+use h4_auth::{AuthError, authorize};
+use h4_contracts::{LocationError, LocationRequest, parse_object};
+use h4_core::Product;
+use h4_geo::Point;
+use std::time::SystemTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub struct Service {
+    pub keys: Keys,
+    pub directory: Directory,
+    pub store: LiveStore,
+    pub limits: Limits,
+}
+
+impl Service {
+    fn refused(&mut self, error: LocationError) -> LocationError {
+        if self.limits.failed() {
+            error
+        } else {
+            LocationError::Throttled
+        }
+    }
+    /// `product` comes from the route. It selects which membership to check and grants nothing.
+    pub fn update(
+        &mut self,
+        product: Product,
+        token: &str,
+        body: &[u8],
+    ) -> Result<bool, LocationError> {
+        let identity = match self.keys.verify(token)? {
+            Ok(identity) => identity,
+            Err(_) => return Err(self.refused(LocationError::Unauthorized)),
+        };
+        // Looked up on every request, so revocation and sign-out apply to the next one.
+        let memberships = self
+            .directory
+            .memberships(product, identity)
+            .map_err(|_| LocationError::Unavailable)?;
+        let (key, capacity) = match authorize(&memberships) {
+            Ok(pair) => pair,
+            Err(AuthError::Denied) => return Err(self.refused(LocationError::Forbidden)),
+            Err(_) => return Err(self.refused(LocationError::Unauthorized)),
+        };
+        if !self.limits.update(&key) {
+            return Err(LocationError::Throttled);
+        }
+        let input: LocationRequest = parse_object(body).ok_or(LocationError::InvalidObservation)?;
+        let point =
+            Point::new(input.lat, input.lng).map_err(|_| LocationError::InvalidObservation)?;
+        let observed = OffsetDateTime::parse(&input.observed_at, &Rfc3339)
+            .map_err(|_| LocationError::InvalidObservation)?;
+        match self.store.heartbeat(
+            &key,
+            point,
+            SystemTime::from(observed),
+            input.accuracy_m,
+            capacity,
+        ) {
+            Ok(Outcome::Accepted) => Ok(true),
+            Ok(Outcome::NotNewer) => Ok(false),
+            Err(Error::Unavailable) => Err(LocationError::Unavailable),
+            _ => Err(LocationError::InvalidObservation),
+        }
+    }
+}

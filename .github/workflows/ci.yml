@@ -1,0 +1,346 @@
+# H4 continuous integration.
+#
+# Policy (enforced by tests/test_workflows.py):
+#   * no secrets and no hosted Supabase credentials anywhere in this file; PR jobs only talk to throwaway local containers
+#   * every `uses:` is pinned to a full commit SHA; permissions are read-only; every job has a timeout
+#   * triggers are `pull_request` (never `pull_request_target`) into main, and pushes to main
+#   * a skipped test is a failure: integration jobs set H4_REQUIRE_SERVICES=1 and assert zero skips from the junit report
+#   * every concern is its own named job; the "CI gate" job aggregates them so branch protection needs only one check name
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ruff:
+    name: Ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync ruff check .
+
+  pyright:
+    name: Pyright
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync pyright
+
+  unit-tests:
+    name: Unit tests (no services)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync pytest -q -p no:cacheprovider --ignore=tests/integration
+
+  full-suite:
+    name: Full pytest suite (PostgreSQL 17 + Redis)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      H4_REQUIRE_SERVICES: "1"
+      H4_TEST_ADMIN_URL: postgresql://h4_admin:h4_local_dev_only@127.0.0.1:55432/postgres
+      H4_TEST_REDIS_URL: redis://127.0.0.1:56379/0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - name: Start the dev stack (digest-pinned PostGIS 17 + Redis 7.4, localhost only)
+        run: docker compose -f docker/compose.dev.yml up -d --wait
+      - name: Wait until both services are stably reachable
+        run: uv run --no-sync python scripts/ci_wait_for_services.py --postgres "$H4_TEST_ADMIN_URL" --redis "$H4_TEST_REDIS_URL"
+      - name: Run the entire suite (including the real Redis container restart test)
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs --junitxml=junit-full.xml
+      - name: Fail on any skipped, failed or errored test
+        run: uv run --no-sync python scripts/ci_assert_no_skips.py junit-full.xml
+      - name: Upload junit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-full
+          path: junit-full.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  postgis-integration:
+    name: PostGIS integration (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: PostgreSQL 17 / PostGIS 3.5
+            image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6
+          - label: PostgreSQL 15 / PostGIS 3.3
+            image: postgis/postgis:15-3.3@sha256:a2fc46b52819d25add4ed93d3da83e106e17ea3ace6883cce3791631c9820bb2
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: h4_admin
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U h4_admin -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      H4_REQUIRE_SERVICES: "1"
+      H4_TEST_ADMIN_URL: postgresql://h4_admin:ci_only_not_a_secret@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync python scripts/ci_wait_for_services.py --postgres "$H4_TEST_ADMIN_URL"
+      - name: PostGIS coverage, antimeridian, pole, boundary and distance tests
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs tests/integration/test_postgis_geo.py --junitxml=junit.xml
+      - run: uv run --no-sync python scripts/ci_assert_no_skips.py junit.xml
+
+  migrations:
+    name: Migrations apply/rollback/reapply (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: PostgreSQL 17 / PostGIS 3.5
+            image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6
+          - label: PostgreSQL 15 / PostGIS 3.3
+            image: postgis/postgis:15-3.3@sha256:a2fc46b52819d25add4ed93d3da83e106e17ea3ace6883cce3791631c9820bb2
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: h4_admin
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U h4_admin -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      H4_REQUIRE_SERVICES: "1"
+      H4_TEST_ADMIN_URL: postgresql://h4_admin:ci_only_not_a_secret@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync python scripts/ci_wait_for_services.py --postgres "$H4_TEST_ADMIN_URL"
+      - name: Apply, constraints, time zones, rollback, reapply, plain-PostgreSQL apply, database posture, checksum guards
+        run: >-
+          uv run --no-sync pytest -q -p no:cacheprovider -rs
+          tests/integration/test_migration_h4_foundation.py tests/integration/test_rollback.py tests/integration/test_database_posture.py
+          tests/test_migration_manifest.py
+          --junitxml=junit.xml
+      - run: uv run --no-sync python scripts/ci_assert_no_skips.py junit.xml
+
+  isolation-rls:
+    name: Product isolation and RLS (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: PostgreSQL 17 / PostGIS 3.5
+            image: postgis/postgis:17-3.5@sha256:01a6a70e41e6c4467c8f55f6063555ed72db2d6662cd0d571040d42eadaeb6f6
+          - label: PostgreSQL 15 / PostGIS 3.3
+            image: postgis/postgis:15-3.3@sha256:a2fc46b52819d25add4ed93d3da83e106e17ea3ace6883cce3791631c9820bb2
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: h4_admin
+          POSTGRES_PASSWORD: ci_only_not_a_secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U h4_admin -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      H4_REQUIRE_SERVICES: "1"
+      H4_TEST_ADMIN_URL: postgresql://h4_admin:ci_only_not_a_secret@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - run: uv run --no-sync python scripts/ci_wait_for_services.py --postgres "$H4_TEST_ADMIN_URL"
+      - name: Privilege matrix, per-product RLS, maintenance-only purge, role properties, function grants
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs tests/integration/test_product_isolation_rls.py --junitxml=junit.xml
+      - run: uv run --no-sync python scripts/ci_assert_no_skips.py junit.xml
+
+  redis-integration:
+    name: Redis integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      H4_REQUIRE_SERVICES: "1"
+      H4_TEST_REDIS_URL: redis://127.0.0.1:56379/0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - name: Start Redis from the digest-pinned dev compose file (the restart test uses this container)
+        run: docker compose -f docker/compose.dev.yml up -d --wait redis
+      - run: uv run --no-sync python scripts/ci_wait_for_services.py --redis "$H4_TEST_REDIS_URL"
+      - name: Atomic updates, TTL, ghost members, concurrency, isolation, recovery, 100-provider simulation
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs tests/integration/test_redis_store.py --junitxml=junit.xml
+      - run: uv run --no-sync python scripts/ci_assert_no_skips.py junit.xml
+
+  rust:
+    name: Rust and authorization end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - name: Install the toolchain pinned in rust-toolchain.toml, and redis-server
+        run: |
+          rustup toolchain install
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Start the disposable PostGIS container and wait for it
+        run: |
+          docker compose -f docker/compose.dev.yml up -d --wait postgres
+          uv run --no-sync python scripts/ci_wait_for_services.py --postgres postgresql://h4_admin:h4_local_dev_only@127.0.0.1:55432/postgres
+      - name: All Rust tests, including PostGIS coverage and the ones that start their own redis-server
+        run: cargo test --workspace --locked -- --include-ignored
+      - name: TypeScript format, lint, types, tests and build (includes the SDK)
+        run: |
+          npm install --global pnpm@12.31.0
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm test
+          pnpm build
+      - run: cargo build --locked -p h4-server
+      - name: Supabase Auth, membership, consent, revocation and product isolation against the real server
+        run: node scripts/test-ingestion.mjs
+
+  dependency-audit:
+    name: Dependency security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - name: Export the locked, hashed dependency set
+        run: uv export --locked --no-emit-project --extra dev -o "$RUNNER_TEMP/requirements.txt"
+      - name: pip-audit (fails on any known vulnerability)
+        run: uvx --from pip-audit==2.10.1 pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --progress-spinner off
+
+  secret-scan:
+    name: Secret scan (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks v8.30.1 (checksum verified)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan every commit (redacted output; fails on any finding)
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --exit-code 1 .'
+
+  workflow-lint:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+      - name: Install a pinned shellcheck (actionlint lints the shell inside run blocks when it is on PATH)
+        run: |
+          uv tool install shellcheck-py==0.11.0.1
+          shellcheck --version
+      - run: uvx --from actionlint-py==1.7.12.25 actionlint
+
+  gate:
+    name: CI gate
+    if: always()
+    needs:
+      - ruff
+      - pyright
+      - unit-tests
+      - full-suite
+      - postgis-integration
+      - migrations
+      - isolation-rls
+      - redis-integration
+      - rust
+      - dependency-audit
+      - secret-scan
+      - workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required job must have succeeded (skipped or cancelled counts as failure)
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {name: job["result"] for name, job in needs.items() if job["result"] != "success"}
+          for name, job in sorted(needs.items()):
+              print(f"{job['result']:>10}  {name}")
+          if bad:
+              print(f"FAILED: {bad}", file=sys.stderr)
+              sys.exit(1)
+          print("all required jobs succeeded")
+          PY

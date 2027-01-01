@@ -1,0 +1,16 @@
+[package]
+name = "h4-matching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+[lints]
+workspace = true
+
+[dependencies]
+h4-core = { path = "../core" }
+
+[dev-dependencies]
+h4-adapters = { path = "../adapters" }
+h4-geo = { path = "../geo" }
