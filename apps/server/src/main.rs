@@ -79,8 +79,9 @@ async fn process(state: Shared, product: Product, request: Request) -> Result<bo
         Body::Slow => LocationError::Timeout,
         Body::TooLarge => LocationError::TooLarge,
     })?;
-    let mut service = state
-        .try_lock_owned()
+    // Providers report at the same moments, so updates queue briefly; a longer wait is overload.
+    let mut service = tokio::time::timeout(Duration::from_secs(1), state.lock_owned())
+        .await
         .map_err(|_| LocationError::Unavailable)?;
     tokio::task::spawn_blocking(move || service.update(product, &token, &body))
         .await
