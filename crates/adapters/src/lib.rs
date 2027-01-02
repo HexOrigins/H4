@@ -1,7 +1,9 @@
 //! Blocking Redis and PostgreSQL adapters for trusted server callers. No authentication happens here.
 mod coverage;
+mod database;
 mod directory;
 pub use coverage::{Coverage, CoverageUnavailable};
+pub use database::{Database, InvalidAuthority};
 pub use directory::{Directory, DirectoryUnavailable};
 use h4_core::{Product, ProviderKey};
 use h4_geo::{ObservationPolicy, Point, Rejection};

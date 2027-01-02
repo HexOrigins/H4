@@ -1,10 +1,9 @@
 //! Deletes a stored position as soon as its provider stops being authorized.
 //! Reads recheck authorization separately, and positions expire, so a delayed removal is bounded.
-use h4_adapters::{Directory, LiveStore};
+use h4_adapters::{Database, Directory, LiveStore};
 use std::{sync::mpsc, thread, time::Duration};
-use tokio_postgres::Config;
 
-pub fn start(database: Config, redis_url: String) -> Result<(), &'static str> {
+pub fn start(database: Database, redis_url: String) -> Result<(), &'static str> {
     let (ready, listening) = mpsc::channel();
     thread::spawn(move || {
         let mut listener = Directory::new(database);

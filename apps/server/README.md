@@ -31,6 +31,25 @@ server only `printf %s "$KEY" | sha256sum`.
 The server listens for HTTPS on 127.0.0.1 only and prints its address. SIGTERM or Ctrl-C stops new connections,
 gives running requests up to 10 seconds and exits 0. Give a supervisor longer than that before it kills the process.
 
+## Hosted mode
+
+`H4_ENV=hosted` with `H4_ENABLE_INGEST=1`. Nothing here has run on a real host yet. Differences from local mode:
+
+| Variable | Hosted value |
+|---|---|
+| `H4_AUTH_ISSUER` | `https://` URL without a trailing slash, such as `https://<project>.supabase.co/auth/v1` |
+| `H4_DATABASE_URL` and the coverage URLs | any network host name; TLS is required and the certificate and host name are checked |
+| `H4_DATABASE_CA_FILE` | optional PEM of the authority that signed the database certificate, when no public one did |
+| `H4_ISSUER_CA_FILE` | the same for the issuer |
+| `H4_REDIS_URL` | `rediss://` URL, or `redis://` only to a private-network service name or 127.0.0.1 |
+| `H4_PORT` | required |
+| `H4_LISTEN_ADDRESS` | optional, default `0.0.0.0` |
+
+`H4_LOCAL_DIR` is not used. The server speaks **plain HTTP** in hosted mode, so run it only behind a platform proxy
+that terminates TLS, such as Render's, and never expose its port directly. It accepts HTTP/1.1 only and closes a
+connection that sends no complete request headers for 125 seconds. Connect the database directly or through a
+session-mode pooler: revocation uses `LISTEN` and the coverage lookup sets a role.
+
 ## GET /healthz and /readyz
 
 Neither takes a credential, and both answer with an empty body. `/healthz` is 200 while the process serves.

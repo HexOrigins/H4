@@ -14,18 +14,43 @@ const MIN_REFETCH: Duration = Duration::from_secs(10);
 pub struct Keys(Arc<Mutex<Cache>>);
 
 struct Cache {
+    agent: ureq::Agent,
     issuer: String,
     loaded: Option<(Verifier, Instant)>,
     attempted: Option<Instant>,
 }
 
 impl Keys {
-    pub fn new(issuer: String) -> Self {
-        Self(Arc::new(Mutex::new(Cache {
+    /// With `authority` (PEM), the issuer's certificate must be signed by it instead of a public one.
+    pub fn new(issuer: String, authority: Option<Vec<u8>>) -> Result<Self, &'static str> {
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .max_redirects(0)
+            .https_only(issuer.starts_with("https://"))
+            .proxy(None);
+        if let Some(pem) = authority {
+            let invalid = "invalid issuer certificate authority";
+            let mut certificates = Vec::new();
+            for item in ureq::tls::parse_pem(&pem) {
+                if let ureq::tls::PemItem::Certificate(certificate) = item.map_err(|_| invalid)? {
+                    certificates.push(certificate);
+                }
+            }
+            if certificates.is_empty() {
+                return Err(invalid);
+            }
+            config = config.tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::new_with_certs(&certificates))
+                    .build(),
+            );
+        }
+        Ok(Self(Arc::new(Mutex::new(Cache {
+            agent: config.build().into(),
             issuer,
             loaded: None,
             attempted: None,
-        })))
+        }))))
     }
     /// Whether tokens can be verified now, fetching the keys if they are missing or too old.
     pub fn available(&self) -> bool {
@@ -60,7 +85,7 @@ impl Cache {
             return;
         }
         self.attempted = Some(Instant::now());
-        if let Some(verifier) = fetch(&self.issuer) {
+        if let Some(verifier) = fetch(&self.agent, &self.issuer) {
             self.loaded = Some((verifier, Instant::now()));
         }
     }
@@ -81,13 +106,7 @@ impl Cache {
     }
 }
 
-fn fetch(issuer: &str) -> Option<Verifier> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
+fn fetch(agent: &ureq::Agent, issuer: &str) -> Option<Verifier> {
     let body = agent
         .get(format!("{issuer}/.well-known/jwks.json"))
         .call()

@@ -24,6 +24,11 @@ Choices that affect people who use or build on H4. Items marked *planned* are de
 - Anyone operating H4 needs their own legal review of consent wording and retention before using real data.
 - Service areas at the North or South Pole are not supported.
 
+## Hosting
+
+- *Implemented, not deployed:* hosted mode requires certificate-checked TLS to PostgreSQL and the issuer. Redis may be
+  unencrypted only inside the platform's private network. TLS from clients ends at the platform's proxy.
+
 ## Nearby search
 
 - A product backend authenticates with its own key; the server stores only its SHA-256 digest.

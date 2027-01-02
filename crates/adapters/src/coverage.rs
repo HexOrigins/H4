@@ -1,11 +1,12 @@
 //! Market coverage and exact distance from PostGIS, under one product's runtime role.
 //! The SQL functions in `supabase/migrations` make every geometry decision.
 //! The login role needs membership of that product's `h4_<product>_runtime` role and nothing else.
+use crate::database::Database;
 use crate::directory::{DEADLINE, Session, connect, run};
 use h4_core::Product;
 use h4_geo::Point;
 use tokio::runtime;
-use tokio_postgres::{Config, Row, types::ToSql};
+use tokio_postgres::{Row, types::ToSql};
 
 /// The database gave no answer. Never treat this as "not covered".
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,7 +18,7 @@ pub struct CoverageUnavailable;
 /// never a transaction-mode pooler.
 pub struct Coverage {
     product: Product,
-    config: Config,
+    database: Database,
     session: Option<Session>,
     runtime: Option<runtime::Runtime>,
 }
@@ -31,14 +32,15 @@ const fn set_role(product: Product) -> &'static str {
 
 impl Coverage {
     /// `product` must come from authenticated server context, never from request data.
-    /// No TLS: the caller must restrict `config` to a local database.
-    pub fn new(mut config: Config, product: Product) -> Self {
-        config
+    pub fn new(database: impl Into<Database>, product: Product) -> Self {
+        let mut database = database.into();
+        database
+            .config
             .connect_timeout(DEADLINE)
             .options("-c statement_timeout=2000");
         Self {
             product,
-            config,
+            database,
             session: None,
             runtime: runtime::Builder::new_current_thread()
                 .enable_all()
@@ -54,7 +56,7 @@ impl Coverage {
     ) -> Result<Vec<Row>, CoverageUnavailable> {
         let unavailable = |_| CoverageUnavailable;
         if self.session.as_ref().is_none_or(|s| s.client.is_closed()) {
-            let session = run(&self.runtime, connect(&self.config)).map_err(unavailable)?;
+            let session = run(&self.runtime, connect(&self.database)).map_err(unavailable)?;
             // Kept only once the role is set, so no query can run as the login role.
             run(
                 &self.runtime,
