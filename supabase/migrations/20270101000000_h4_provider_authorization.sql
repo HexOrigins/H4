@@ -1,4 +1,4 @@
--- PROPOSED, NOT READY FOR HOSTED USE. Requires the two applied H4 migrations and Supabase Auth's auth schema.
+-- Requires 20261019095730_h4_geo_foundation, 20261019101446_h4_geo_query_functions and Supabase Auth's auth schema.
 -- Product-owned provider membership, duty and location consent. Each product backend writes its own schema.
 -- H4's login role joins h4_authz, which can run four narrow functions and read no table. Additive only.
 
@@ -11,7 +11,7 @@ end $$;
 
 -- Providers the server must re-check. Private: only the two definer functions below read or clear it. The
 -- NOTIFY carries no payload because any database login may LISTEN.
-create table h4.provider_changes (
+create table if not exists h4.provider_changes (
   id bigint generated always as identity primary key,
   product text not null,
   provider_ref text not null
@@ -24,7 +24,7 @@ declare s text; t text;
 begin
   foreach s in array array['bhive', 'recon'] loop
     execute format($t$
-      create table %I.h4_providers (
+      create table if not exists %I.h4_providers (
         user_id uuid primary key,
         provider_ref text not null unique check (provider_ref ~ '^[A-Za-z0-9._:-]{1,128}$'),
         role text not null default 'provider' check (role in ('provider', 'staff')),
@@ -33,7 +33,7 @@ begin
         updated_at timestamptz not null default now()
       )$t$, s);
     execute format($t$
-      create table %1$I.h4_duty_sessions (
+      create table if not exists %1$I.h4_duty_sessions (
         id bigint generated always as identity primary key,
         user_id uuid not null references %1$I.h4_providers (user_id) on delete cascade,
         started_at timestamptz not null default now(),
@@ -42,7 +42,7 @@ begin
         check (ends_at > started_at and ends_at <= started_at + interval '24 hours')
       )$t$, s);
     execute format($t$
-      create table %1$I.h4_location_consents (
+      create table if not exists %1$I.h4_location_consents (
         id bigint generated always as identity primary key,
         user_id uuid not null references %1$I.h4_providers (user_id) on delete cascade,
         policy_version text not null check (length(policy_version) between 1 and 64),
@@ -52,12 +52,15 @@ begin
         check (expires_at > granted_at)
       )$t$, s);
     -- Serves "the newest row for this user" without walking every other user's history.
-    execute format('create index on %I.h4_duty_sessions (user_id, id desc)', s);
-    execute format('create index on %I.h4_location_consents (user_id, id desc)', s);
+    execute format('create index if not exists h4_duty_sessions_user_id_id_idx on %I.h4_duty_sessions (user_id, id desc)', s);
+    execute format('create index if not exists h4_location_consents_user_id_id_idx on %I.h4_location_consents (user_id, id desc)', s);
     foreach t in array array['h4_providers', 'h4_duty_sessions', 'h4_location_consents'] loop
       execute format('alter table %I.%I enable row level security', s, t);
-      execute format('create policy %I on %I.%I to %I using (true) with check (true)',
-                     t || '_owner_backend', s, t, s || '_backend');
+      if not exists (select 1 from pg_policies p
+                     where p.schemaname = s and p.tablename = t and p.policyname = t || '_owner_backend') then
+        execute format('create policy %I on %I.%I to %I using (true) with check (true)',
+                       t || '_owner_backend', s, t, s || '_backend');
+      end if;
       execute format('revoke all on %I.%I from public', s, t);
       -- No DELETE: consent and duty history are ended or revoked, not erased, by the product backend.
       execute format('grant select, insert, update on %I.%I to %I', s, t, s || '_backend');
@@ -66,7 +69,7 @@ begin
 end $$;
 
 -- Private: one row per membership in either product. No role is granted this view.
-create view h4.provider_state as
+create or replace view h4.provider_state as
   select 'BHIVE'::text as product, p.user_id, p.provider_ref, p.role, p.status = 'active' as active, p.capacity,
     (select case when d.ended_at is null and d.started_at <= now() and d.ends_at > now() then d.ends_at end
       from bhive.h4_duty_sessions d where d.user_id = p.user_id order by d.id desc limit 1) as duty_until,
@@ -84,20 +87,22 @@ revoke all on h4.provider_state from public;
 
 -- Queues the affected user's membership in the changed product only; the other product is unaffected. A deleted
 -- or renamed membership is queued under its old reference too.
-create function h4.queue_provider_change()
+-- Type names in these functions are schema-qualified: an empty search_path does not stop a caller's temporary
+-- schema from supplying a type, whose check would then run as the function's owner.
+create or replace function h4.queue_provider_change()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
-  old_row jsonb := case when tg_op <> 'INSERT' then to_jsonb(old) end;
-  new_row jsonb := case when tg_op <> 'DELETE' then to_jsonb(new) end;
+  old_row pg_catalog.jsonb := case when tg_op <> 'INSERT' then to_jsonb(old) end;
+  new_row pg_catalog.jsonb := case when tg_op <> 'DELETE' then to_jsonb(new) end;
 begin
   insert into h4.provider_changes (product, provider_ref)
     select s.product, s.provider_ref from h4.provider_state s
       where s.product = upper(tg_table_schema)
-        and s.user_id in ((old_row->>'user_id')::uuid, (new_row->>'user_id')::uuid)
+        and s.user_id in ((old_row->>'user_id')::pg_catalog.uuid, (new_row->>'user_id')::pg_catalog.uuid)
     union
     select upper(tg_table_schema), old_row->>'provider_ref' where old_row ? 'provider_ref';
   notify h4_provider_changed;
@@ -111,13 +116,13 @@ declare s text; t text;
 begin
   foreach s in array array['bhive', 'recon'] loop
     foreach t in array array['h4_providers', 'h4_duty_sessions', 'h4_location_consents'] loop
-      execute format('create trigger %I after insert or update or delete on %I.%I '
+      execute format('create or replace trigger %I after insert or update or delete on %I.%I '
                      'for each row execute function h4.queue_provider_change()', t || '_queue', s, t);
     end loop;
   end loop;
 end $$;
 
-create function h4.ack_provider_changes(p_ids bigint[])
+create or replace function h4.ack_provider_changes(p_ids bigint[])
 returns void
 language sql
 security definer
@@ -126,7 +131,7 @@ as $$ delete from h4.provider_changes c where c.id = any(p_ids) $$;
 
 -- A signed-in user's membership in one product. No rows unless that exact Supabase Auth session is still live, so
 -- sign-out, ban and deletion take effect on the next request even though the access token has not expired.
-create function h4.session_memberships(p_product text, p_user uuid, p_session uuid)
+create or replace function h4.session_memberships(p_product text, p_user uuid, p_session uuid)
 returns table (product text, provider_ref text, role text, active boolean, on_duty boolean, consent boolean,
                capacity integer, valid_until bigint)
 language sql
@@ -145,7 +150,7 @@ as $$
 $$;
 
 -- Whether a stored position may still be kept and shown.
-create function h4.provider_visible(p_product text, p_provider_ref text)
+create or replace function h4.provider_visible(p_product text, p_provider_ref text)
 returns boolean
 language sql
 stable
@@ -165,7 +170,7 @@ $$;
 
 -- Queued changes with the current answer for each, so a backlog costs one round trip per batch. At-least-once:
 -- the server acknowledges a change only after acting on it.
-create function h4.pending_provider_changes()
+create or replace function h4.pending_provider_changes()
 returns table (id bigint, product text, provider_ref text, visible boolean)
 language sql
 stable

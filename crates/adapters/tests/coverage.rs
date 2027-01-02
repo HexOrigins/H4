@@ -83,6 +83,7 @@ impl Database {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         owner
             .run(&fs::read_to_string(root.join("tests/sql/bootstrap_supabase_roles.sql")).unwrap());
+        owner.run(&fs::read_to_string(root.join("tests/sql/auth_tables.sql")).unwrap());
         let mut migrations: Vec<_> = fs::read_dir(root.join("supabase/migrations"))
             .unwrap()
             .map(|entry| entry.unwrap().path())

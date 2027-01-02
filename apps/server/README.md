@@ -120,7 +120,7 @@ A search waits up to a second for the one before it, then answers 503.
 A write needs a verified ES256 or RS256 token for a signed-in, non-anonymous user, a live Auth session,
 and a membership in that route's product that is active, on duty, consented and has capacity. One person may belong
 to both products; membership, consent, stored position and visibility are separate. Sign-out and ban apply to both. Only the newest duty and
-consent row counts. The tables and the four functions the server may call are in `supabase/proposed/`.
+consent row counts. The tables and the four functions the server may call are in `supabase/migrations/`.
 
 | Change | Next write | Stored position |
 |---|---|---|

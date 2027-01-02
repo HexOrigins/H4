@@ -55,3 +55,10 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
   The idle limit was checked locally with a 3 second value; no automated test waits out 125 seconds.
 - Token verification now uses `aws-lc-rs`, which removes the `rsa` crate and its timing advisory (H4 only ever
   verified with public keys, which the advisory does not affect). CI now audits Rust dependencies as well as Python.
+- Authorization migration promoted from `supabase/proposed/` to `supabase/migrations/` (reapplicable, with rollback and
+  proposal page). Local: database tests on PostgreSQL 17 passed (135); not yet applied to a hosted database here.
+- Review fix before applying it: a product backend could run SQL as the migration owner, by creating temporary types
+  named `jsonb` or `uuid` that the definer trigger picked up. The trigger now names `pg_catalog` types; a test runs
+  that attack and failed before the change.
+- Container image for hosted mode (`Dockerfile`), carrying the public Supabase database certificate authority.
+  Built locally; not yet deployed.
