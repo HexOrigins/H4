@@ -273,6 +273,14 @@ jobs:
         run: uv export --locked --no-emit-project --extra dev -o "$RUNNER_TEMP/requirements.txt"
       - name: pip-audit (fails on any known vulnerability)
         run: uvx --from pip-audit==2.10.1 pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --progress-spinner off
+      - name: cargo-audit (fails on any known vulnerability or warning; checksum verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          name=cargo-audit-x86_64-unknown-linux-musl-v0.23.0
+          curl -sSfL -o "$name.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$name.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $name.tgz" | sha256sum -c -
+          tar -xzf "$name.tgz"
+          "./$name/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
 
   secret-scan:
     name: Secret scan (gitleaks, full history)

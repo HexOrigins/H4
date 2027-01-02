@@ -53,3 +53,5 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
   certificate in the issuer CA file is trusted, not only the first. Tests now cover `sslmode=disable`, an untrusted
   issuer and a wrong database host name, and concurrent end-to-end runs take turns changing the test cluster's TLS.
   The idle limit was checked locally with a 3 second value; no automated test waits out 125 seconds.
+- Token verification now uses `aws-lc-rs`, which removes the `rsa` crate and its timing advisory (H4 only ever
+  verified with public keys, which the advisory does not affect). CI now audits Rust dependencies as well as Python.
