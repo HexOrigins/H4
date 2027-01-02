@@ -61,7 +61,8 @@ def evaluate(results: dict[str, list[dict]]) -> dict[str, str]:
     check("schemas", [r.get("nspname") for r in get("schemas") or []] == ["bhive", "h4", "recon"], f"got {get('schemas')}")
     check("postgis", get("postgis") == [{"extname": "postgis", "schema": "extensions"}], f"got {get('postgis')}")
     rls = get("rls") or []
-    check("rls", [r.get("tablename") for r in rls] == ["geo_location_events", "geo_market_cells", "geo_markets", "geo_service_areas", "products"]
+    check("rls", [r.get("tablename") for r in rls] == ["geo_location_events", "geo_market_cells", "geo_markets", "geo_service_areas", "products",
+                                                          "provider_changes"]
           and all(r.get("rowsecurity") is True for r in rls), f"got {rls}")
     check("policies", get("policies") == [{"n": 12}], f"got {get('policies')}")
     roles = get("roles") or []

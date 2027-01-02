@@ -1,4 +1,4 @@
--- ROLLBACK for the proposed migration. Drops membership, duty and consent records. Disposable local databases only.
+-- ROLLBACK for the provider authorization migration. Drops membership, duty and consent records. Review before use: it erases that history.
 drop function if exists h4.provider_visible(text, text);
 drop function if exists h4.session_memberships(text, uuid, uuid);
 drop function if exists h4.ack_provider_changes(bigint[]);

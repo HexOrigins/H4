@@ -18,7 +18,7 @@ const NETWORK = process.env.H4_TEST_DOCKER_NETWORK ?? "h4-dev_default";
 const PG_PORT = process.env.H4_TEST_PG_PORT ?? "55432";
 const AUTH_IMAGE =
   "supabase/gotrue:v2.201.0@sha256:49df576762d43ec091612436171f39c22afc7f890252405f040541fbeaa3de0b";
-const PROPOSED = "supabase/proposed/20261231000000_h4_provider_authorization";
+const AUTHORIZATION = "20270101000000_h4_provider_authorization";
 
 const run = randomBytes(4).toString("hex");
 const db = "h4_auth_" + run;
@@ -409,9 +409,8 @@ try {
 
   for (const file of readdirSync("supabase/migrations").sort())
     psql(readFileSync("supabase/migrations/" + file, "utf8"));
-  const up = readFileSync(PROPOSED + ".sql", "utf8");
-  psql(up);
-  psql(readFileSync(PROPOSED + ".down.sql", "utf8"));
+  const up = readFileSync(`supabase/migrations/${AUTHORIZATION}.sql`, "utf8");
+  psql(readFileSync(`supabase/rollbacks/${AUTHORIZATION}.down.sql`, "utf8"));
   assert.equal(psql("select to_regclass('bhive.h4_providers') is null"), "t");
   psql(up);
   console.log("ok migration apply, rollback, reapply");

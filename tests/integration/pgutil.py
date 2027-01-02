@@ -15,6 +15,7 @@ ADMIN_URL = os.getenv(
 MIGRATIONS = sorted((ROOT / "supabase" / "migrations").glob("*.sql"))
 ROLLBACKS = sorted((ROOT / "supabase" / "rollbacks").glob("*.down.sql"), reverse=True)
 BOOTSTRAP = ROOT / "tests" / "sql" / "bootstrap_supabase_roles.sql"
+AUTH_TABLES = ROOT / "tests" / "sql" / "auth_tables.sql"
 
 
 def require_services() -> bool:
@@ -46,6 +47,7 @@ def apply_migrations(url, bootstrap=True):
     with psycopg.connect(url, autocommit=True) as conn:
         if bootstrap:
             run_script(conn, BOOTSTRAP)
+        run_script(conn, AUTH_TABLES)
         for path in MIGRATIONS:
             run_script(conn, path)
 

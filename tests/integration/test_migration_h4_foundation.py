@@ -29,8 +29,9 @@ def test_schemas_and_postgis_location(db_url):
             "select count(*) from pg_tables where schemaname = 'public' "
             "and tablename in ('geo_markets','geo_service_areas','geo_market_cells','geo_location_events')"
         ).fetchone()[0] == 0
-        assert conn.execute("select count(*) from pg_tables where schemaname in ('bhive','recon')"
-                            ).fetchone()[0] == 0
+        assert {f"{r[0]}.{r[1]}" for r in conn.execute(
+            "select schemaname, tablename from pg_tables where schemaname in ('bhive','recon')")} == {
+            f"{s}.h4_{t}" for s in ("bhive", "recon") for t in ("providers", "duty_sessions", "location_consents")}
 
 
 @pytest.mark.parametrize("role", ["anon", "authenticated", "bhive_backend", "recon_backend", "h4_maintenance"])
@@ -149,4 +150,17 @@ def test_invalid_time_zones_rejected_on_insert_and_update(db_url, zone):
         conn.execute("insert into h4.geo_markets (product_id,id,name,timezone) values ('BHIVE','tz-upd','m','UTC')")
         with pytest.raises(psycopg.errors.InvalidParameterValue):
             conn.execute("update h4.geo_markets set timezone = %s where id = 'tz-upd'", (zone,))
+        conn.rollback()
+
+
+def test_temporary_types_cannot_run_a_backends_code_inside_the_definer_trigger(db_url):
+    """PostgreSQL resolves an unqualified type name in the caller's temporary schema first, whatever search_path says."""
+    with psycopg.connect(db_url) as conn:
+        conn.execute("set local role bhive_backend")
+        conn.execute("create function pg_temp.trap(text) returns boolean language plpgsql as "
+                     "$$ begin raise exception 'ran as %', current_user; end $$")
+        for name in ("jsonb", "uuid"):
+            conn.execute(f"create domain pg_temp.{name} as pg_catalog.text check (pg_temp.trap(value))")
+        conn.execute("insert into bhive.h4_providers (user_id, provider_ref) "
+                     "values (pg_catalog.gen_random_uuid(), 'trap')")
         conn.rollback()

@@ -123,4 +123,4 @@ def test_no_h4_function_is_executable_by_public(seeded):
             where n.nspname = 'h4' and a.privilege_type = 'EXECUTE' and a.grantee = 0""").fetchall()
         assert rows == [], rows
         assert conn.execute("select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace "
-                            "where n.nspname = 'h4'").fetchone()[0] == 4  # purge, timezone trigger, two query functions
+                            "where n.nspname = 'h4'").fetchone()[0] == 9  # purge, timezone trigger, two query, five authorization

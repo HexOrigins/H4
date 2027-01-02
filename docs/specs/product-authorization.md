@@ -1,6 +1,6 @@
 # Product authorization and isolation specification
 
-Status: database layer **implemented and tested locally**; membership, duty and consent tested locally against Supabase Auth with the [proposed migration](../../supabase/proposed/), which is not ready for hosted use.
+Status: database layer **implemented and tested locally**; membership, duty and consent tested locally against Supabase Auth with the [authorization migration](../../supabase/migrations/20270101000000_h4_provider_authorization.sql).
 
 ## 1. Model
 One Supabase project, three application schemas (`h4`, `bhive`, `recon`), shared Supabase `auth`. Sharing infrastructure never
