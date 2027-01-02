@@ -1,41 +1,65 @@
 use crate::{keys::Keys, limits::Limits};
 use h4_adapters::{Directory, Error, LiveStore, Outcome};
-use h4_auth::{AuthError, authorize};
+use h4_auth::{AuthError, Identity, authorize};
 use h4_contracts::{LocationError, LocationRequest, parse_object};
 use h4_core::Product;
 use h4_geo::Point;
-use std::time::SystemTime;
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+/// What is checked before a request may wait for the service, so that an unauthenticated or
+/// over-limit caller never takes a place in its queue.
+pub struct Gate {
+    keys: Keys,
+    limits: Mutex<Limits>,
+}
+
+impl Gate {
+    pub fn new(keys: Keys) -> Arc<Self> {
+        Arc::new(Self {
+            keys,
+            limits: Default::default(),
+        })
+    }
+    /// Blocking: a signing-key refresh makes an HTTP request.
+    pub fn admit(&self, token: &str) -> Result<Identity, LocationError> {
+        let Ok(identity) = self.keys.verify(token)? else {
+            return Err(self.refused(LocationError::Unauthorized));
+        };
+        let mut limits = self.limits.lock().map_err(|_| LocationError::Unavailable)?;
+        if !limits.user(identity.user_id.as_u128()) {
+            return Err(LocationError::Throttled);
+        }
+        Ok(identity)
+    }
+    /// Failed authentication and authorization share one budget.
+    fn refused(&self, error: LocationError) -> LocationError {
+        if self.limits.lock().is_ok_and(|mut limits| limits.failed()) {
+            error
+        } else {
+            LocationError::Throttled
+        }
+    }
+}
+
 pub struct Service {
-    pub keys: Keys,
+    pub gate: Arc<Gate>,
     pub directory: Directory,
     pub store: LiveStore,
     pub limits: Limits,
 }
 
 impl Service {
-    fn refused(&mut self, error: LocationError) -> LocationError {
-        if self.limits.failed() {
-            error
-        } else {
-            LocationError::Throttled
-        }
-    }
-    /// `product` comes from the route. It selects which membership to check and grants nothing.
+    /// `identity` comes from `Gate::admit`. `product` comes from the route. It selects which membership to check and grants nothing.
     pub fn update(
         &mut self,
         product: Product,
-        token: &str,
+        identity: Identity,
         body: &[u8],
     ) -> Result<bool, LocationError> {
-        let identity = match self.keys.verify(token)? {
-            Ok(identity) => identity,
-            Err(_) => return Err(self.refused(LocationError::Unauthorized)),
-        };
-        if !self.limits.user(identity.user_id.as_u128()) {
-            return Err(LocationError::Throttled);
-        }
         // Looked up on every request, so revocation and sign-out apply to the next one.
         let memberships = self
             .directory
@@ -43,8 +67,8 @@ impl Service {
             .map_err(|_| LocationError::Unavailable)?;
         let (key, capacity) = match authorize(&memberships) {
             Ok(pair) => pair,
-            Err(AuthError::Denied) => return Err(self.refused(LocationError::Forbidden)),
-            Err(_) => return Err(self.refused(LocationError::Unauthorized)),
+            Err(AuthError::Denied) => return Err(self.gate.refused(LocationError::Forbidden)),
+            Err(_) => return Err(self.gate.refused(LocationError::Unauthorized)),
         };
         if !self.limits.update(&key) {
             return Err(LocationError::Throttled);

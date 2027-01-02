@@ -56,7 +56,8 @@ invalid observations 422, query strings 400, slow bodies 408, oversized bodies 4
 throttling 429 with Retry-After, and busy or unavailable storage 503.
 
 The local process handles one update at a time. Up to 1024 others wait up to a second; beyond either, 503.
-A signed-in user may send ten requests at once, then one a second, before anything is looked up.
+Before a request takes a place, its token is verified and its user limited to ten requests at once, then one a
+second.
 Each provider may send five updates at once, then one a second. Apps should add a little
 random delay to their reporting timer, so that many providers do not send at the same instant. Failed authorization has a separate three-attempt
 budget with one refill every two seconds. These limits reset on process restart.
