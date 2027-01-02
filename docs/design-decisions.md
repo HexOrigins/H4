@@ -29,6 +29,10 @@ Choices that affect people who use or build on H4. Items marked *planned* are de
 - A product backend authenticates with its own key; the server stores only its SHA-256 digest.
 - A point outside every market is a successful answer with its own `outcome`, distinct from "nobody nearby".
 - If coverage, live state or authorization cannot be established, the answer is an error, never an empty list.
+- Live state cannot be established for one availability window (60 seconds) after Redis starts empty, restarts or loses
+  its data: providers on duty may not have reported yet, so search is an error. The same applies after Redis takes no
+  writes, or the server cannot authorize updates, for half a window (30 seconds), so providers must report at least
+  that often. Redis must not evict keys.
 - Coverage is checked for the searched point only.
-- Visibility is one database query per candidate. Large candidate sets will need batching.
+- Visibility for all of a search's candidates is checked in one database query.
 - Ranking is by straight-line distance, then provider ID. A search older than 5 seconds is refused.

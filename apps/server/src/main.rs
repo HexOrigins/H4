@@ -1,3 +1,4 @@
+mod health;
 mod ingest;
 mod keys;
 mod limits;
@@ -9,7 +10,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode as Status, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use h4_adapters::{Coverage, Directory};
 use h4_contracts::{
@@ -152,6 +153,44 @@ async fn handle_nearby(route: Arc<nearby::Route>, request: Request) -> Response 
     stamp(response, &id)
 }
 
+fn health(up: bool) -> Response {
+    let status = if up {
+        Status::OK
+    } else {
+        Status::SERVICE_UNAVAILABLE
+    };
+    let mut response = status.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL),
+    );
+    response
+}
+
+/// Resolves on SIGTERM or Ctrl-C.
+fn stop_signal() -> Result<impl Future<Output = ()>, &'static str> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| "signal handler failed")?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "signal handler failed")?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// `H4_PORT`, or 0 for any free port.
+fn port() -> Result<u16, &'static str> {
+    match std::env::var_os("H4_PORT") {
+        None => Ok(0),
+        Some(value) => value
+            .to_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or("H4_PORT must be a port number"),
+    }
+}
+
 /// Neither connection is encrypted, so the database must be on this machine.
 fn local_database(variable: &str) -> Result<tokio_postgres::Config, &'static str> {
     let database: tokio_postgres::Config = std::env::var(variable)
@@ -206,11 +245,12 @@ async fn main() -> Result<(), &'static str> {
             .map_err(|_| "invalid fixture directory")?;
     // Local only: both services must be on this machine, because neither connection is encrypted.
     let issuer = std::env::var("H4_AUTH_ISSUER").map_err(|_| "missing auth issuer")?;
-    let port = issuer.strip_prefix("http://127.0.0.1:");
-    if port.and_then(|p| p.parse::<u16>().ok()).is_none() {
+    let issuer_port = issuer.strip_prefix("http://127.0.0.1:");
+    if issuer_port.and_then(|p| p.parse::<u16>().ok()).is_none() {
         return Err("auth issuer must be http://127.0.0.1:<port>");
     }
     let database = local_database("H4_DATABASE_URL")?;
+    let port = port()?;
     let (bhive, recon) = (
         nearby_config(Product::Bhive)?,
         nearby_config(Product::Recon)?,
@@ -221,10 +261,15 @@ async fn main() -> Result<(), &'static str> {
         return Err("each product needs its own key");
     }
     let url = format!("unix://{}", directory.join("redis.sock").display());
-    let store = h4_adapters::LiveStore::connect(&url, 60).map_err(|_| "local Redis unavailable")?;
+    let store = h4_adapters::LiveStore::connect(&url, 60).map_err(|error| match error {
+        h4_adapters::Error::EvictionEnabled => "Redis must use maxmemory-policy noeviction",
+        _ => "local Redis unavailable",
+    })?;
     revocation::start(database.clone(), url.clone())?;
+    let keys = Keys::new(issuer);
+    let readiness = health::start(database.clone(), url.clone(), keys.clone())?;
     let state = Arc::new(Mutex::new(Service {
-        keys: Keys::new(issuer),
+        keys,
         directory: Directory::new(database.clone()),
         store,
         limits: Default::default(),
@@ -238,7 +283,13 @@ async fn main() -> Result<(), &'static str> {
             }),
         );
     }
-    let mut app = app.with_state(state);
+    let mut app = app
+        .with_state(state)
+        .route("/healthz", get(|| async { health(true) }))
+        .route(
+            "/readyz",
+            get(move || async move { health(readiness.ready()) }),
+        );
     for (product, config) in [(Product::Bhive, bhive), (Product::Recon, recon)] {
         let Some((key, coverage)) = config else {
             continue;
@@ -265,7 +316,16 @@ async fn main() -> Result<(), &'static str> {
     )
     .await
     .map_err(|_| "invalid TLS configuration")?;
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "bind failed")?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind failed")?;
+    // Registered before the address is announced, so a supervisor's signal is never missed.
+    let stop = stop_signal()?;
+    let handle = axum_server::Handle::new();
+    let stopping = handle.clone();
+    tokio::spawn(async move {
+        stop.await;
+        // No new connections; requests already running get this long to finish.
+        stopping.graceful_shutdown(Some(Duration::from_secs(10)));
+    });
     println!(
         "https://{}",
         listener.local_addr().map_err(|_| "address failed")?
@@ -275,6 +335,7 @@ async fn main() -> Result<(), &'static str> {
         .map_err(|_| "listener failed")?;
     axum_server::from_tcp_rustls(listener, tls)
         .map_err(|_| "listener failed")?
+        .handle(handle)
         .serve(app.into_make_service())
         .await
         .map_err(|_| "server failed")

@@ -57,6 +57,10 @@ const redisCli = (...args) =>
     .trim();
 const positionStored = (product, ref) =>
   redisCli("HEXISTS", `h4:v2:{${product}}:p:${ref}`, "lat") === "1";
+// Ends the search warm-up without waiting a minute. The replay epoch is left alone.
+const endWarmUp = () => {
+  for (const product of ["BHIVE", "RECON"]) redisCli("HSET", `h4:v2:{${product}}:epoch`, "warm", "0");
+};
 async function positionRemoved(product, ref) {
   for (let i = 0; i < 300 && positionStored(product, ref); i++) await delay(20);
   assert.equal(positionStored(product, ref), false, "position was not removed");
@@ -279,6 +283,7 @@ try {
     ]),
   );
   let serverLog = "";
+  const serverPort = await freePort();
   server = spawn("target/debug/h4-server", [], {
     env: {
       ...nearbyEnv,
@@ -286,6 +291,7 @@ try {
       H4_ENV: "local",
       H4_ENABLE_LOCAL_INGEST: "1",
       H4_LOCAL_DIR: dir,
+      H4_PORT: String(serverPort),
       H4_AUTH_ISSUER: issuer,
       H4_DATABASE_URL: `postgres://${apiRole}:${apiPassword}@127.0.0.1:${proxyPort}/${db}`,
     },
@@ -298,6 +304,33 @@ try {
   const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(10_000) });
   const origin = line.toString().trim();
   server.stdout.on("data", (chunk) => (serverLog += chunk));
+  assert.equal(origin, `https://127.0.0.1:${serverPort}`);
+
+  // A fresh connection each time, so no idle one outlives the certificate or delays shutdown.
+  async function health(path) {
+    const req = request(origin + path, {
+      agent: false,
+      ca: readFileSync(dir + "/cert.pem"),
+      signal: AbortSignal.timeout(3000),
+    });
+    req.end();
+    const [res] = await once(req, "response");
+    let text = "";
+    for await (const chunk of res) text += chunk;
+    assert.equal(text, "");
+    assert.equal(res.headers["cache-control"], "no-store");
+    return res.statusCode;
+  }
+  async function readiness(status, seconds) {
+    const until = Date.now() + seconds * 1000;
+    while ((await health("/readyz")) !== status) {
+      assert.ok(Date.now() < until, `/readyz did not answer ${status} within ${seconds} s`);
+      await delay(200);
+    }
+  }
+  assert.equal(await health("/healthz"), 200);
+  await readiness(200, 5);
+  console.log("ok the server listens on H4_PORT and reports healthy and ready");
 
   const fix = () => ({
     lat: 26.1224,
@@ -492,7 +525,10 @@ try {
 
   databaseSilent = true;
   await expect(503, driver);
+  await readiness(503, 15);
+  assert.equal(await health("/healthz"), 200);
   databaseSilent = false;
+  await readiness(200, 15);
   await delay(5000);
   assert.equal(await expect(200, driver), true);
   revokeConsent("bhive", driver);
@@ -608,6 +644,7 @@ try {
     providers,
     truncated,
   });
+  endWarmUp(); // A quick run would still be inside the first window.
   assert.deepEqual(await ask(), found(["driver-1", "op-1", "far-1"]));
   assert.deepEqual(await ask({ ...here, limit: 2 }), found(["driver-1", "op-1"], true));
   assert.deepEqual(await ask({ ...here, radius_m: 500 }), found(["driver-1", "op-1"]));
@@ -689,9 +726,47 @@ try {
     assert.ok(!serverLog.includes(secret), "the server log holds a secret or a position");
   console.log("ok the server log holds no key, token or coordinate");
 
+  const exited = (child) => once(child, "exit", { signal: AbortSignal.timeout(15_000) });
+  const redisDown = exited(redis);
+  redis.kill();
+  await redisDown;
+  await readiness(503, 15);
+  rmSync(dir + "/redis.sock", { force: true });
+  redis = spawn(
+    "redis-server",
+    ["--port", "0", "--unixsocket", "redis.sock", "--save", "", "--appendonly", "no"],
+    { cwd: dir, stdio: "ignore" },
+  );
+  await readiness(200, 15);
+  await delay(5000);
+  assert.equal(await expect(200, operator, fix(), "recon"), true);
+  assert.deepEqual(await ask(here, "recon"), { ok: false, status: 503, error: "unavailable" });
+  endWarmUp();
+  assert.deepEqual(await ask(here, "recon"), found(["op-1"]));
+  console.log("ok a Redis restart is unready while it lasts and needs no server restart");
+
+  // Updates cannot be authorized, although Redis and the rest of the database work.
+  const membershipLookup = "function h4.session_memberships(text, uuid, uuid)";
+  psql(`revoke execute on ${membershipLookup} from h4_authz`);
+  await readiness(503, 15);
+  await delay(31_000);
+  psql(`grant execute on ${membershipLookup} to h4_authz`);
+  await readiness(200, 15);
+  await delay(3000);
+  assert.deepEqual(await ask(here, "recon"), { ok: false, status: 503, error: "unavailable" });
+  endWarmUp();
+  assert.equal(await expect(200, operator, fix(), "recon"), true);
+  assert.deepEqual(await ask(here, "recon"), found(["op-1"]));
+  console.log("ok an authorization outage warms search up again instead of answering empty");
+
   const burst = [];
   for (let i = 0; i < 5; i++) burst.push((await send("junk", fix(), "bhive")).status);
   assert.ok(burst.includes(429), "failed authentication is not throttled");
+  const stopped = exited(server);
+  server.kill("SIGTERM");
+  assert.deepEqual(await stopped, [0, null]);
+  await assert.rejects(health("/healthz"));
+  console.log("ok SIGTERM stops the server cleanly");
   console.log("HTTPS ingestion with Supabase Auth passed");
 } finally {
   for (const child of [server, redis])

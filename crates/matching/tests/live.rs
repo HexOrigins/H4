@@ -63,6 +63,17 @@ impl Drop for Redis {
 fn ranks_real_nearby_results_for_one_product() {
     let redis = Redis::start();
     let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    // End the search warm-up without waiting for it.
+    assert!(
+        Command::new("redis-cli")
+            .arg("-s")
+            .arg(redis.url().trim_start_matches("unix://"))
+            .args(["HSET", "h4:v2:{BHIVE}:epoch", "warm", "0"])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
     let origin = Point::new(26.1224, -80.1373).unwrap();
     thread::sleep(Duration::from_millis(30));
     let mut beat = |product, id: &str, lat_offset: f64, capacity| {

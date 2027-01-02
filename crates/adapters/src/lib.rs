@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub enum Error {
     Unavailable,
     InvalidTtl,
+    /// Redis is allowed to evict keys, so an absence would mean nothing.
+    EvictionEnabled,
     InvalidRadius,
     UnsupportedLatitude,
     Implausible,
@@ -39,8 +41,12 @@ pub struct Search {
     pub truncated: bool,
     pub corrupt_rows: usize,
 }
+/// Blocking client. A connection that fails is dropped, so a late reply is never read as another
+/// command's answer. A command whose connection drops is sent once more on a new one, so the call
+/// after a Redis restart is still answered.
 pub struct LiveStore {
-    conn: Connection,
+    client: redis::Client,
+    conn: Option<Connection>,
     ttl: u32,
 }
 fn prefix(product: Product) -> String {
@@ -57,28 +63,97 @@ impl LiveStore {
         if !(1..=3600).contains(&ttl_seconds) {
             return Err(Error::InvalidTtl);
         }
-        let timeout = Duration::from_secs(2);
-        let mut conn = redis::Client::open(url)?.get_connection_with_timeout(timeout)?;
-        conn.set_read_timeout(Some(timeout))?;
-        conn.set_write_timeout(Some(timeout))?;
-        for product in [Product::Bhive, Product::Recon] {
-            let ns = prefix(product);
-            if !cmd("EVAL")
-                .arg(include_str!("connect.lua"))
-                .arg(2)
-                .arg(format!("{ns}:epoch"))
-                .arg(format!("{ns}:exp"))
-                .arg(ttl_seconds)
-                .query::<bool>(&mut conn)?
-            {
-                return Err(Error::InvalidTtl);
-            }
-        }
+        let client = redis::Client::open(url)?;
+        let conn = open(&client, ttl_seconds)?;
         Ok(Self {
-            conn,
+            client,
+            conn: Some(conn),
             ttl: ttl_seconds,
         })
     }
+    /// Every command here is safe to send twice. A heartbeat that was stored before its reply was
+    /// lost reports `NotNewer` when sent again.
+    fn with<T>(
+        &mut self,
+        mut work: impl FnMut(&mut Connection) -> redis::RedisResult<T>,
+    ) -> Result<T, Error> {
+        if let Some(mut conn) = self.conn.take() {
+            match work(&mut conn) {
+                Ok(value) => {
+                    self.conn = Some(conn);
+                    return Ok(value);
+                }
+                // A timeout is not retried: Redis may be busy, and the caller has waited enough.
+                Err(error) if error.is_connection_dropped() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut conn = open(&self.client, self.ttl)?;
+        let value = work(&mut conn)?;
+        self.conn = Some(conn);
+        Ok(value)
+    }
+    /// Records that updates can be accepted right now: call it about once a second, and only while
+    /// updates can be authorized. Fails if Redis refuses writes. Search is unavailable once this has
+    /// not succeeded for half an availability window, and warms up again afterwards. It also restores
+    /// this store's settings if Redis was emptied.
+    pub fn keep_alive(&mut self) -> Result<(), Error> {
+        let ttl = self.ttl;
+        self.with(|conn| {
+            cmd("SET")
+                .arg(format!("{}:probe", prefix(Product::Bhive)))
+                .arg(1)
+                .arg("PX")
+                .arg(5000)
+                .query::<()>(conn)
+        })?;
+        check(self.with(|conn| prepare(conn, ttl))?)?;
+        for product in [Product::Bhive, Product::Recon] {
+            let mut script = cmd("EVAL");
+            script
+                .arg(include_str!("alive.lua"))
+                .arg(1)
+                .arg(format!("{}:epoch", prefix(product)))
+                .arg(ttl);
+            self.with(|conn| script.query::<i32>(conn))?;
+        }
+        Ok(())
+    }
+}
+
+fn check(prepared: i32) -> Result<(), Error> {
+    match prepared {
+        1 => Ok(()),
+        2 => Err(Error::EvictionEnabled),
+        _ => Err(Error::InvalidTtl),
+    }
+}
+/// Marks both products' namespaces as this Redis process's. 1 when usable, otherwise why not.
+fn prepare(conn: &mut Connection, ttl_seconds: u32) -> redis::RedisResult<i32> {
+    let mut result = 1;
+    for product in [Product::Bhive, Product::Recon] {
+        let ns = prefix(product);
+        let code = cmd("EVAL")
+            .arg(include_str!("connect.lua"))
+            .arg(2)
+            .arg(format!("{ns}:epoch"))
+            .arg(format!("{ns}:exp"))
+            .arg(ttl_seconds)
+            .query::<i32>(conn)?;
+        // Both namespaces are visited, so each is told about a problem.
+        if code != 1 {
+            result = code;
+        }
+    }
+    Ok(result)
+}
+fn open(client: &redis::Client, ttl_seconds: u32) -> Result<Connection, Error> {
+    let timeout = Duration::from_secs(2);
+    let mut conn = client.get_connection_with_timeout(timeout)?;
+    conn.set_read_timeout(Some(timeout))?;
+    conn.set_write_timeout(Some(timeout))?;
+    check(prepare(&mut conn, ttl_seconds)?)?;
+    Ok(conn)
 }
 
 impl LiveStore {
@@ -103,7 +178,9 @@ impl LiveStore {
         let ns = prefix(key.product());
         let id = key.provider_id();
         let (lat, lng) = point.degrees();
-        let code = cmd("EVAL")
+        let ttl = self.ttl;
+        let mut script = cmd("EVAL");
+        script
             .arg(include_str!("heartbeat.lua"))
             .arg(3)
             .arg(format!("{ns}:epoch"))
@@ -115,8 +192,8 @@ impl LiveStore {
             .arg(lng)
             .arg(accuracy_m)
             .arg(capacity)
-            .arg(self.ttl)
-            .query::<i32>(&mut self.conn)?;
+            .arg(ttl);
+        let code = self.with(|conn| script.query::<i32>(conn))?;
         match code {
             1 => Ok(Outcome::Accepted),
             0 => Ok(Outcome::NotNewer),
@@ -130,24 +207,26 @@ impl LiveStore {
     pub fn withdraw(&mut self, key: &ProviderKey) -> Result<(), Error> {
         let ns = prefix(key.product());
         let id = key.provider_id();
-        cmd("EVAL")
+        let mut script = cmd("EVAL");
+        script
             .arg(include_str!("withdraw.lua"))
             .arg(2)
             .arg(format!("{ns}:p:{id}"))
             .arg(format!("{ns}:exp"))
             .arg(id)
-            .arg(self.ttl)
-            .query::<i32>(&mut self.conn)?;
+            .arg(self.ttl);
+        self.with(|conn| script.query::<i32>(conn))?;
         Ok(())
     }
     pub fn cleanup(&mut self, product: Product, limit: u32) -> Result<usize, Error> {
         let ns = prefix(product);
-        Ok(cmd("EVAL")
+        let mut script = cmd("EVAL");
+        script
             .arg(include_str!("cleanup.lua"))
             .arg(1)
             .arg(format!("{ns}:exp"))
-            .arg(limit.min(1000))
-            .query(&mut self.conn)?)
+            .arg(limit.min(1000));
+        self.with(|conn| script.query(conn))
     }
     /// Caller must verify current membership, duty and consent for each scoped key.
     /// Return false for revoked or expired grants and an error for unavailable state.
@@ -162,7 +241,9 @@ impl LiveStore {
             keys.iter().map(&mut authorized).collect()
         })
     }
-    /// `nearby`, asking about every candidate in one call. The answers are in the order of the
+    /// `nearby`, asking about every candidate in one call. Unavailable for one availability window
+    /// after Redis starts or loses its data, because the index cannot yet say who is absent.
+    /// The answers are in the order of the
     /// keys; any other number of answers is unavailable state.
     pub fn nearby_batch(
         &mut self,
@@ -174,16 +255,20 @@ impl LiveStore {
         check_latitude(point)?;
         h4_geo::validate_radius(radius_km).map_err(|_| Error::InvalidRadius)?;
         let ns = prefix(product);
-        type Snapshot = ((u64, u64), u64, bool, Vec<Vec<String>>);
-        let ((sec, micro), epoch, overflow, rows): Snapshot = cmd("EVAL")
+        type Snapshot = ((u64, u64), u64, u8, Vec<Vec<String>>);
+        let mut script = cmd("EVAL");
+        script
             .arg(include_str!("search.lua"))
             .arg(2)
             .arg(format!("{ns}:epoch"))
             .arg(format!("{ns}:exp"))
             .arg(format!("{ns}:p:"))
-            .query(&mut self.conn)?;
-        if overflow {
-            return Err(Error::TooManyCandidates);
+            .arg(self.ttl);
+        let ((sec, micro), epoch, state, rows): Snapshot = self.with(|conn| script.query(conn))?;
+        match state {
+            0 => {}
+            1 => return Err(Error::TooManyCandidates),
+            _ => return Err(Error::Unavailable),
         }
         let now = sec * 1_000_000 + micro;
         let mut candidates = Vec::new();

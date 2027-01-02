@@ -93,6 +93,76 @@ impl Drop for Redis {
     }
 }
 
+/// Ends the warm-up without waiting for it. The replay epoch is left alone.
+fn end_warm_up(url: &str) {
+    let mut conn = redis::Client::open(url).unwrap().get_connection().unwrap();
+    for product in ["BHIVE", "RECON"] {
+        redis::cmd("HSET")
+            .arg(format!("h4:v2:{{{product}}}:epoch"))
+            .arg("warm")
+            .arg(0)
+            // Far ahead, so tests without a probe are not treated as an outage.
+            .arg("alive")
+            .arg(9_000_000_000_000_000_u64)
+            .query::<i32>(&mut conn)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires redis-server"]
+fn the_same_store_works_again_after_redis_restarts_or_is_emptied() {
+    let mut redis = Redis::new();
+    let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    let point = Point::new(40.7, -74.0).unwrap();
+    let key = ProviderKey::new(Product::Bhive, "reconnecting").unwrap();
+    let beat = |store: &mut LiveStore, at| store.heartbeat(&key, point, at, 5.0, 1);
+    assert!(store.keep_alive().is_ok());
+
+    // Restarted between two calls: the next one is answered, not lost to the dead connection. Its
+    // observation predates the new epoch, so it is refused like any replay.
+    redis.stop();
+    redis.start();
+    let before = SystemTime::now();
+    thread::sleep(Duration::from_millis(30));
+    assert!(matches!(beat(&mut store, before), Ok(Outcome::Expired)));
+    assert!(matches!(
+        beat(&mut store, SystemTime::now()),
+        Ok(Outcome::Accepted)
+    ));
+
+    redis.stop();
+    let during = SystemTime::now();
+    assert!(store.keep_alive().is_err());
+    assert!(beat(&mut store, during).is_err());
+    thread::sleep(Duration::from_millis(30));
+    redis.start();
+    // The failed connection was dropped, and an observation from before the restart stays refused.
+    assert!(matches!(beat(&mut store, during), Ok(Outcome::Expired)));
+    assert!(matches!(
+        beat(&mut store, SystemTime::now()),
+        Ok(Outcome::Accepted)
+    ));
+
+    redis::cmd("FLUSHALL")
+        .query::<()>(
+            &mut redis::Client::open(redis.url())
+                .unwrap()
+                .get_connection()
+                .unwrap(),
+        )
+        .unwrap();
+    let emptied = SystemTime::now();
+    thread::sleep(Duration::from_millis(30));
+    assert!(beat(&mut store, SystemTime::now()).is_err());
+    assert!(store.keep_alive().is_ok());
+    assert!(matches!(beat(&mut store, emptied), Ok(Outcome::Expired)));
+    assert!(matches!(
+        beat(&mut store, SystemTime::now()),
+        Ok(Outcome::Accepted)
+    ));
+}
+
 #[test]
 #[ignore = "requires redis-server"]
 fn concurrent_writers_and_restart_reject_replay() {
@@ -104,6 +174,7 @@ fn restart(snapshot: bool) {
     let mut redis = Redis::new();
     let url = redis.url();
     let mut store = LiveStore::connect(&url, 60).unwrap();
+    end_warm_up(&url);
     let point = Point::new(40.7, -74.0).unwrap();
     let key = ProviderKey::new(Product::Bhive, "recovery-provider").unwrap();
     let other = ProviderKey::new(Product::Recon, "recovery-provider").unwrap();
@@ -204,6 +275,13 @@ fn restart(snapshot: bool) {
             Outcome::Expired
         ));
     }
+    for product in [Product::Bhive, Product::Recon] {
+        assert!(matches!(
+            recovered.nearby(product, point, 1.0, |_| Ok(true)),
+            Err(Error::Unavailable)
+        ));
+    }
+    end_warm_up(&url);
     assert!(
         recovered
             .nearby(Product::Bhive, point, 1.0, |_| Ok(true))
@@ -243,6 +321,15 @@ fn availability() {
     let url = redis.url();
     assert!(url.starts_with("unix:///"));
     let mut store = LiveStore::connect(&url, 1).unwrap();
+    assert!(matches!(
+        store.nearby(Product::Bhive, Point::new(0., 0.).unwrap(), 1., |_| Ok(
+            true
+        )),
+        Err(Error::Unavailable)
+    ));
+    // One real availability window, with no shortcut.
+    thread::sleep(Duration::from_millis(1100));
+    end_warm_up(&url);
     let a = Product::Bhive;
     let b = Product::Recon;
     let key = ProviderKey::new(a, "same").unwrap();
@@ -345,6 +432,7 @@ fn bounded_search_and_corrupt_rows() {
     let redis = Redis::new();
     let url = redis.url();
     let mut store = LiveStore::connect(&url, 60).unwrap();
+    end_warm_up(&url);
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()
         .get_connection()
@@ -390,6 +478,7 @@ fn bounded_search_and_corrupt_rows() {
 fn impossible_jump_does_not_replace_last_fix() {
     let redis = Redis::new();
     let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    end_warm_up(&redis.url());
     let key = ProviderKey::new(Product::Bhive, "jump").unwrap();
     let origin = Point::new(0.0, 179.9999).unwrap();
     let across = Point::new(0.0, -179.9999).unwrap();
@@ -441,6 +530,7 @@ fn impossible_jump_does_not_replace_last_fix() {
 fn withdraw_removes_the_position_and_blocks_in_flight_observations() {
     let redis = Redis::new();
     let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    end_warm_up(&redis.url());
     let key = ProviderKey::new(Product::Bhive, "revoked").unwrap();
     let other = ProviderKey::new(Product::Recon, "revoked").unwrap();
     let point = Point::new(26.1224, -80.1373).unwrap();
@@ -480,6 +570,7 @@ fn withdraw_removes_the_position_and_blocks_in_flight_observations() {
 fn five_hundred_candidates_are_authorized_in_one_call() {
     let redis = Redis::new();
     let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    end_warm_up(&redis.url());
     let point = Point::new(26.1, -80.1).unwrap();
     for n in 0..500 {
         let key = ProviderKey::new(Product::Bhive, format!("bee-{n}")).unwrap();
@@ -507,5 +598,141 @@ fn five_hundred_candidates_are_authorized_in_one_call() {
     assert!(matches!(
         store.nearby_batch(Product::Bhive, point, 1.0, |_| Ok(Vec::new())),
         Err(Error::Unavailable)
+    ));
+}
+
+#[test]
+#[ignore = "requires redis-server"]
+fn ping_fails_when_redis_refuses_writes_and_a_timeout_is_not_retried() {
+    let redis = Redis::new();
+    let mut store = LiveStore::connect(&redis.url(), 60).unwrap();
+    let key = ProviderKey::new(Product::Bhive, "stalled").unwrap();
+    let point = Point::new(40.7, -74.0).unwrap();
+    let mut admin = redis::Client::open(redis.url())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut maxmemory = |limit: &str| {
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg("maxmemory")
+            .arg(limit)
+            .query::<()>(&mut admin)
+            .unwrap()
+    };
+    maxmemory("1");
+    assert!(store.keep_alive().is_err());
+    maxmemory("0");
+    assert!(store.keep_alive().is_ok());
+
+    // Longer than one 2 s timeout and shorter than two, so a second attempt would succeed.
+    redis::cmd("CLIENT")
+        .arg("PAUSE")
+        .arg(3000)
+        .query::<()>(&mut admin)
+        .unwrap();
+    assert!(
+        store
+            .heartbeat(&key, point, SystemTime::now(), 5.0, 1)
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "requires redis-server"]
+fn warm_up_is_at_most_a_minute_and_restarts_when_its_deadline_is_missing() {
+    let redis = Redis::new();
+    let url = redis.url();
+    let mut store = LiveStore::connect(&url, 3600).unwrap();
+    let mut admin = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let epoch = "h4:v2:{BHIVE}:epoch";
+    let (start, warm): (u64, u64) = redis::cmd("HMGET")
+        .arg(epoch)
+        .arg("start")
+        .arg("warm")
+        .query(&mut admin)
+        .unwrap();
+    assert_eq!(warm - start, 60_000_000);
+
+    // An epoch written without a deadline warms up again rather than answering.
+    end_warm_up(&url);
+    redis::cmd("HDEL")
+        .arg(epoch)
+        .arg("warm")
+        .query::<i32>(&mut admin)
+        .unwrap();
+    assert!(store.keep_alive().is_ok());
+    assert!(matches!(
+        store.nearby(Product::Bhive, Point::new(0., 0.).unwrap(), 1., |_| Ok(
+            true
+        )),
+        Err(Error::Unavailable)
+    ));
+}
+
+#[test]
+#[ignore = "requires redis-server"]
+fn search_is_unavailable_after_updates_could_not_be_accepted_or_eviction_is_on() {
+    let redis = Redis::new();
+    let url = redis.url();
+    let mut store = LiveStore::connect(&url, 2).unwrap();
+    let point = Point::new(40.7, -74.0).unwrap();
+    let mut admin = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut config = |name: &str, value: &str| {
+        redis::cmd("CONFIG")
+            .arg("SET")
+            .arg(name)
+            .arg(value)
+            .query::<()>(&mut admin)
+            .unwrap()
+    };
+    let search = |store: &mut LiveStore| {
+        store
+            .nearby(Product::Bhive, point, 1.0, |_| Ok(true))
+            .map(|found| found.providers.len())
+    };
+    // Probes for longer than the 2 s window, so the warm-up ends for real.
+    let probe = |store: &mut LiveStore| {
+        for _ in 0..9 {
+            store.keep_alive().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        }
+    };
+    probe(&mut store);
+    assert_eq!(search(&mut store), Ok(0));
+
+    // Longer than half the window but shorter than it: positions may already have expired.
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(search(&mut store), Err(Error::Unavailable));
+    probe(&mut store);
+
+    // Full: writes fail while reads still work.
+    config("maxmemory", "1");
+    assert!(store.keep_alive().is_err());
+    thread::sleep(Duration::from_millis(1100));
+    assert_eq!(search(&mut store), Err(Error::Unavailable));
+    config("maxmemory", "0");
+    store.keep_alive().unwrap();
+    assert_eq!(search(&mut store), Err(Error::Unavailable));
+    probe(&mut store);
+    assert_eq!(search(&mut store), Ok(0));
+
+    config("maxmemory-policy", "allkeys-lru");
+    assert_eq!(store.keep_alive(), Err(Error::EvictionEnabled));
+    // At once, and still after the policy is put back.
+    assert_eq!(search(&mut store), Err(Error::Unavailable));
+    config("maxmemory-policy", "noeviction");
+    store.keep_alive().unwrap();
+    assert_eq!(search(&mut store), Err(Error::Unavailable));
+    config("maxmemory-policy", "allkeys-lru");
+    assert!(matches!(
+        LiveStore::connect(&url, 2),
+        Err(Error::EvictionEnabled)
     ));
 }

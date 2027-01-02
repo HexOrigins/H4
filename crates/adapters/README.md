@@ -8,8 +8,11 @@ and retains only the ordering timestamp. A heartbeat does not reserve a job.
 Use one TTL per Redis instance, 1 to 3600 seconds. The observation policy
 limits availability to 60 seconds even with a longer TTL. Redis rejects future
 timestamps and observations before the product's current Redis session.
-Reconnect after failure. A changed Redis run ID invalidates the search index.
-Keep persistence off and use no eviction. Snapshots can retain private data
+A failed connection is dropped and replaced, and a command whose connection drops is sent once more. A timeout is
+not retried. A changed Redis run ID invalidates the search index. Search is unavailable for one availability window
+after the index is created, including on an empty Redis, and again after `keep_alive` has not succeeded for half that long, so providers must report at least that often.
+A caller of `LiveStore` must run `keep_alive` about once a second while updates can be authorized, as the server does.
+Keep persistence off. Eviction must be off (`noeviction`); connecting fails otherwise. Snapshots can retain private data
 even though restored records cannot grant availability.
 
 The product index contains IDs and expiry times only. Lua reads up to 2,000
