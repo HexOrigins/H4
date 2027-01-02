@@ -19,10 +19,10 @@ use h4_contracts::{
     REQUEST_ID_HEADER, RETRY_AFTER_SECONDS, location_path, nearby_path,
 };
 use h4_core::Product;
-use ingest::Service;
+use ingest::{Gate, Service};
 use keys::Keys;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_postgres::config::Host;
 
 type Shared = Arc<Mutex<Service>>;
@@ -69,7 +69,15 @@ async fn read_body(request: Request) -> Result<axum::body::Bytes, Body> {
     .map_err(|_| Body::TooLarge)
 }
 
-async fn process(state: Shared, product: Product, request: Request) -> Result<bool, LocationError> {
+/// Room for every provider of a large pilot to report at once.
+const MAX_QUEUED_UPDATES: usize = 1024;
+
+async fn process(
+    gate: Arc<Gate>,
+    state: Shared,
+    product: Product,
+    request: Request,
+) -> Result<bool, LocationError> {
     check_shape(&request).map_err(|shape| match shape {
         Shape::Query => LocationError::BadRequest,
         Shape::ContentType => LocationError::UnsupportedContentType,
@@ -79,10 +87,27 @@ async fn process(state: Shared, product: Product, request: Request) -> Result<bo
         Body::Slow => LocationError::Timeout,
         Body::TooLarge => LocationError::TooLarge,
     })?;
-    let mut service = state
-        .try_lock_owned()
+    // Bounded apart from the update queue, because a slow signing-key fetch holds every verification.
+    // The task keeps its place even if the caller leaves.
+    static ADMITTING: Semaphore = Semaphore::const_new(MAX_QUEUED_UPDATES);
+    let place = ADMITTING
+        .try_acquire()
         .map_err(|_| LocationError::Unavailable)?;
-    tokio::task::spawn_blocking(move || service.update(product, &token, &body))
+    let identity = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        gate.admit(&token)
+    })
+    .await
+    .map_err(|_| LocationError::Unavailable)??;
+    // Providers report at the same moments, so updates queue briefly; a longer wait is overload.
+    static QUEUE: Semaphore = Semaphore::const_new(MAX_QUEUED_UPDATES);
+    let _place = QUEUE
+        .try_acquire()
+        .map_err(|_| LocationError::Unavailable)?;
+    let mut service = tokio::time::timeout(Duration::from_secs(1), state.lock_owned())
+        .await
+        .map_err(|_| LocationError::Unavailable)?;
+    tokio::task::spawn_blocking(move || service.update(product, identity, &body))
         .await
         .map_err(|_| LocationError::Unavailable)?
 }
@@ -132,9 +157,9 @@ fn stamp(mut response: Response, id: &str) -> Response {
     );
     response
 }
-async fn handle(product: Product, state: Shared, request: Request) -> Response {
+async fn handle(gate: Arc<Gate>, product: Product, state: Shared, request: Request) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let response = match process(state, product, request).await {
+    let response = match process(gate, state, product, request).await {
         Ok(accepted) => Json(LocationAccepted {
             accepted,
             request_id: id.clone(),
@@ -268,8 +293,9 @@ async fn main() -> Result<(), &'static str> {
     revocation::start(database.clone(), url.clone())?;
     let keys = Keys::new(issuer);
     let readiness = health::start(database.clone(), url.clone(), keys.clone())?;
+    let gate = Gate::new(keys);
     let state = Arc::new(Mutex::new(Service {
-        keys,
+        gate: gate.clone(),
         directory: Directory::new(database.clone()),
         store,
         limits: Default::default(),
@@ -278,8 +304,11 @@ async fn main() -> Result<(), &'static str> {
     for product in [Product::Bhive, Product::Recon] {
         app = app.route(
             location_path(product),
-            post(move |State(state): State<Shared>, request: Request| {
-                handle(product, state, request)
+            post({
+                let gate = gate.clone();
+                move |State(state): State<Shared>, request: Request| {
+                    handle(gate.clone(), product, state, request)
+                }
             }),
         );
     }

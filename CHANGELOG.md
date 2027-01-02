@@ -36,3 +36,12 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
 - Nearby search also answers 503, then warms up again, after updates could not be accepted for over 30 seconds (Redis
   refusing writes, or signing keys, the database or the server unavailable), instead of an empty list. The server refuses a Redis that can evict
   keys.
+- Capacity: update limits are per provider instead of one shared update a second, and simultaneous updates wait up to a
+  second instead of being refused.
+  Evidence, 2027-01-01, local release build on a shared 4-core machine, not deployed: 50 providers at one update per
+  4 s were all accepted even when simultaneous; 500 were all accepted only when spread over at least a second.
+- Open before hosting: one signed-in non-member sending hundreds of requests at once can crowd out providers, and
+  adding 500 providers at once stalled revocation processing for about a minute.
+- Review fix: the update queue holds at most 1024 requests. Tokens are verified and each user limited before a request
+  may take a place, so unauthenticated and over-limit requests never wait there. Verifications in progress are capped
+  too.

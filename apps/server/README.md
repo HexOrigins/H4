@@ -55,9 +55,12 @@ matches the body. Authentication failures return 401, denied membership 403,
 invalid observations 422, query strings 400, slow bodies 408, oversized bodies 413, unsupported content 415,
 throttling 429 with Retry-After, and busy or unavailable storage 503.
 
-The local process serializes writes and rejects concurrent work when busy.
-One shared loopback budget and each provider allow five updates initially
-and refill one per second. Failed authorization has a separate three-attempt
+The local process handles one update at a time. Up to 1024 others wait up to a second; beyond either, 503. At most
+1024 tokens are being verified at once.
+Before a request takes a place, its token is verified and its user limited to ten requests at once, then one a
+second.
+Each provider may send five updates at once, then one a second. Apps should add a little
+random delay to their reporting timer, so that many providers do not send at the same instant. Failed authorization has a separate three-attempt
 budget with one refill every two seconds. These limits reset on process restart.
 A lost Redis connection is replaced without restarting the server. After Redis itself restarts, observations taken
 before the server reconnected are refused, and a provider returns once it sends a newer one.

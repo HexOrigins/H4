@@ -605,6 +605,14 @@ try {
   assert.equal(await expect(200, driver), true);
   assert.equal(await expect(200, operator, fix(), "recon"), true);
   assert.equal(await expect(200, operator, { ...fix(), lat: 26.1225 }, "bhive"), true);
+  // Providers reporting at the same moment all get through.
+  await delay(1100);
+  await Promise.all([
+    expect(200, far, { ...fix(), lat: 26.14 }),
+    expect(200, driver),
+    expect(200, operator, fix(), "recon"),
+    expect(200, operator, { ...fix(), lat: 26.1225 }, "bhive"),
+  ]);
 
   const here = { lat: 26.1224, lng: -80.1373, radius_m: 5000 };
   async function raw(path, credential, body, headers = {}) {
