@@ -22,7 +22,7 @@ use h4_core::Product;
 use ingest::Service;
 use keys::Keys;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_postgres::config::Host;
 
 type Shared = Arc<Mutex<Service>>;
@@ -69,6 +69,9 @@ async fn read_body(request: Request) -> Result<axum::body::Bytes, Body> {
     .map_err(|_| Body::TooLarge)
 }
 
+/// Room for every provider of a large pilot to report at once.
+const MAX_QUEUED_UPDATES: usize = 1024;
+
 async fn process(state: Shared, product: Product, request: Request) -> Result<bool, LocationError> {
     check_shape(&request).map_err(|shape| match shape {
         Shape::Query => LocationError::BadRequest,
@@ -80,6 +83,10 @@ async fn process(state: Shared, product: Product, request: Request) -> Result<bo
         Body::TooLarge => LocationError::TooLarge,
     })?;
     // Providers report at the same moments, so updates queue briefly; a longer wait is overload.
+    static QUEUE: Semaphore = Semaphore::const_new(MAX_QUEUED_UPDATES);
+    let _place = QUEUE
+        .try_acquire()
+        .map_err(|_| LocationError::Unavailable)?;
     let mut service = tokio::time::timeout(Duration::from_secs(1), state.lock_owned())
         .await
         .map_err(|_| LocationError::Unavailable)?;

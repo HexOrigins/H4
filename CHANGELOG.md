@@ -42,3 +42,5 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
   4 s were all accepted even when simultaneous; 500 were all accepted only when spread over at least a second.
 - Open before hosting: one signed-in non-member sending hundreds of requests at once can crowd out providers, and
   adding 500 providers at once stalled revocation processing for about a minute.
+- Review fix: the update queue holds at most 1024 requests, and each signed-in user is limited before any database
+  lookup, so one account can no longer keep the queue full with its own requests.

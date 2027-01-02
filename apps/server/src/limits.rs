@@ -10,6 +10,7 @@ pub struct Limits {
     searches: Option<Instant>,
     failures: Option<Instant>,
     providers: HashMap<ProviderKey, Instant>,
+    users: HashMap<u128, Instant>,
 }
 
 fn take(next: &mut Option<Instant>, now: Instant, interval: u64, burst: u32) -> bool {
@@ -29,6 +30,20 @@ impl Limits {
     /// A product backend's searches: ten at once, then one a second.
     pub fn search(&mut self) -> bool {
         take(&mut self.searches, Instant::now(), 1, 10)
+    }
+    /// Checked before any database work, so one signed-in account cannot keep the server busy. Allows
+    /// more than a provider's budget because one person may report for both products.
+    pub fn user(&mut self, id: u128) -> bool {
+        let now = Instant::now();
+        self.users.retain(|_, deadline| *deadline > now);
+        let mut next = self.users.get(&id).copied();
+        if !take(&mut next, now, 1, 10) {
+            return false;
+        }
+        if let Some(deadline) = next {
+            self.users.insert(id, deadline);
+        }
+        true
     }
     pub fn update(&mut self, key: &ProviderKey) -> bool {
         let now = Instant::now();
@@ -66,4 +81,14 @@ fn one_provider_does_not_use_up_another() {
     }
     assert!(!limits.update(&key(0)));
     assert!((1..500).all(|n| limits.update(&key(n))));
+}
+
+#[test]
+fn one_user_is_limited_without_limiting_others() {
+    let mut limits = Limits::default();
+    for _ in 0..10 {
+        assert!(limits.user(1));
+    }
+    assert!(!limits.user(1));
+    assert!(limits.user(2));
 }

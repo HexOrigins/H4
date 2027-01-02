@@ -33,6 +33,9 @@ impl Service {
             Ok(identity) => identity,
             Err(_) => return Err(self.refused(LocationError::Unauthorized)),
         };
+        if !self.limits.user(identity.user_id.as_u128()) {
+            return Err(LocationError::Throttled);
+        }
         // Looked up on every request, so revocation and sign-out apply to the next one.
         let memberships = self
             .directory
