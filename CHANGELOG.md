@@ -1,6 +1,6 @@
 # Changelog
 
-New entries go at the end, under `Unreleased`. Nothing listed here is production-ready or deployed.
+New entries go at the end, under `Unreleased`. Nothing listed here is production-ready.
 
 The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so their tags are not in it.
 
@@ -17,7 +17,7 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
   revocation (local only; the authorization tables are proposed migrations).
 - Rust CI, including an end-to-end authorization test.
 
-## Unreleased
+## v0.3.0 (pre-release), 2027-01-02
 
 - Product-scoped candidate filtering and ranking (`h4-matching`).
 - Versioned API contract in Rust, generated TypeScript types and an SDK.
@@ -65,3 +65,17 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
 - Client package: `node scripts/pack-sdk.mjs <version>` builds one installable tarball of the TypeScript SDK and
   contract, and the SDK README states the 30 second reporting requirement. Local: installed into an empty project,
   imported and type-checked. Not yet attached to a release.
+- Hosted setup written down (`docs/operations/hosted.md`) with a check script (`scripts/smoke-hosted.mjs`).
+  Evidence, 2027-01-02: server on a development machine against the hosted H4 test Supabase project (authorization
+  migration applied there, synthetic user), local Redis: sign-in, update, nearby, outside coverage and sign-out passed.
+- Deployed for testing, 2027-01-02: Render free web service and Key Value (Virginia) against the H4 test Supabase
+  project. `scripts/smoke-hosted.mjs` passed there. `scripts/load-hosted.mjs`, one update per provider per 4 seconds and
+  a search for all of them every 5: 50 providers, 1,483 updates all accepted (p95 57 ms); 500 providers for 180 seconds
+  on an already-running instance, 21,898 updates accepted and one network error (p95 262 ms), 36 searches all answered
+  with 500 providers (p95 103 ms). Synthetic users and positions from one machine, not a pilot.
+- The same 500-provider run that met a free instance waking from sleep refused 414 updates and 11 of 23 searches with
+  503: a restart makes search unavailable for up to a minute. Adding 450 providers at once did not stall revocation
+  there (1,350 queued changes cleared within 8 seconds).
+- Not covered: paid instances, restarts under load, more than one instance, B-hive and Recon's own database writes.
+
+## Unreleased
