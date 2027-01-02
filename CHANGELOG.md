@@ -24,3 +24,15 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
 - Market coverage and WGS84 distance from Rust on PostGIS.
 - `POST /v1/{product}/providers/nearby` for product backends. Location routes refuse a body sent as a bare JSON array.
 - Licensed under AGPL-3.0-only and prepared for public development.
+- Server lifecycle, 2027-01-01 (Claude agent; not deployed): `/healthz` and `/readyz`, an optional `H4_PORT`, a clean
+  stop on SIGTERM, and Redis reconnection without a server restart. Still loopback only. Evidence: formatting, Clippy,
+  the workspace tests including ignored ones, and `scripts/test-ingestion.mjs` with a Redis restart, all local.
+  Blockers to hosting include TLS to PostgreSQL and Redis, a non-loopback listener behind a proxy, hosted sign-in (the
+  issuer must be local), applied authorization migrations, and limits that are shared between instances.
+- Review fixes, same day: nearby search answers 503 for 60 seconds after Redis starts, restarts or loses its data,
+  instead of an empty list; `/readyz` also requires Redis to accept a write. Two independent agent reviews of the
+  server lifecycle change found no way to replay a position, lose a withdrawal or cross products. The outdated note
+  about batching visibility queries in `docs/design-decisions.md` was corrected.
+- Nearby search also answers 503, then warms up again, after updates could not be accepted for over 30 seconds (Redis
+  refusing writes, or signing keys, the database or the server unavailable), instead of an empty list. The server refuses a Redis that can evict
+  keys.

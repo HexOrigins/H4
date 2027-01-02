@@ -20,6 +20,7 @@ users, and removes all of them on exit.
 | `H4_LOCAL_DIR` | private directory holding `cert.pem`, `key.pem` and `redis.sock` |
 | `H4_AUTH_ISSUER` | `http://127.0.0.1:<port>`; keys are read from `/.well-known/jwks.json` |
 | `H4_DATABASE_URL` | a login role that is a member of `h4_authz` only |
+| `H4_PORT` | optional: port to listen on; any free one when unset |
 | `H4_BHIVE_KEY_SHA256`, `H4_RECON_KEY_SHA256` | optional: SHA-256 (64 hex characters) of that product's backend key |
 | `H4_BHIVE_COVERAGE_DATABASE_URL`, `H4_RECON_COVERAGE_DATABASE_URL` | with it: a login role that is a member of that product's `h4_<product>_runtime` only |
 
@@ -27,7 +28,15 @@ A product's nearby route exists only when both of its variables are set; setting
 the same key, stops startup. Make a key with `openssl rand -hex 32`, give it to that product's backend and give the
 server only `printf %s "$KEY" | sha256sum`.
 
-The server listens on an ephemeral HTTPS port on 127.0.0.1 only.
+The server listens for HTTPS on 127.0.0.1 only and prints its address. SIGTERM or Ctrl-C stops new connections,
+gives running requests up to 10 seconds and exits 0. Give a supervisor longer than that before it kills the process.
+
+## GET /healthz and /readyz
+
+Neither takes a credential, and both answer with an empty body. `/healthz` is 200 while the process serves.
+`/readyz` is 200 only if, in the last 7 seconds, a background check had signing keys, got an answer from the
+authorization database and Redis accepted a write, else 503. A request never reaches a store itself. Coverage logins and the revocation listener are
+not checked, and neither is the search warm-up below, so a ready server can still answer 503 to a nearby search.
 
 ## POST /v1/bhive/locations and /v1/recon/locations
 
@@ -50,7 +59,15 @@ The local process serializes writes and rejects concurrent work when busy.
 One shared loopback budget and each provider allow five updates initially
 and refill one per second. Failed authorization has a separate three-attempt
 budget with one refill every two seconds. These limits reset on process restart.
-Restart the local server to reconnect after Redis failure.
+A lost Redis connection is replaced without restarting the server. After Redis itself restarts, observations taken
+before the server reconnected are refused, and a provider returns once it sends a newer one.
+
+When Redis starts empty, restarts or loses its data, or after updates could not be accepted for over 30 seconds (Redis
+refusing writes, signing keys or the database unavailable, the server down), nearby search answers 503 for 60 seconds.
+Providers on duty must therefore send a position at least every 30 seconds. Redis must use `maxmemory-policy
+noeviction`, or the server does not start. Until every provider
+on duty has had that long to report, an empty result would not mean nobody is there. Location updates are accepted
+throughout.
 
 ## POST /v1/bhive/providers/nearby and /v1/recon/providers/nearby
 
@@ -69,7 +86,7 @@ The body is a JSON object: `lat`, `lng`, `radius_m` (above 0, at most 50000, str
 `providers` holds provider references, closest first, with no position or distance. Only providers that
 `h4.provider_visible` allows at the time of the search are listed. H4 does not check qualifications and assigns
 nobody. `outside_coverage` means the point is in none of the product's enabled markets; whether providers are inside a
-market is not checked. If coverage, Redis or authorization cannot be established, a stored row cannot be read, or
+market is not checked. If coverage, Redis or authorization cannot be established (including the warm-up above), a stored row cannot be read, or
 checking candidates takes over 3 seconds, the answer is 503, never an empty list. Latitudes beyond +/-85.05112878
 inside a market are 422.
 
