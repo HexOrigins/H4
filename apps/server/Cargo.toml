@@ -14,13 +14,14 @@ h4-geo = { path = "../../crates/geo" }
 h4-adapters = { path = "../../crates/adapters" }
 h4-matching = { path = "../../crates/matching" }
 axum = "0.8"
+hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 sha2 = "0.10"
 subtle = "2"
 tokio-postgres = "0.7"
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 time = { version = "0.3", features = ["parsing"] }
 uuid = { version = "1", features = ["v4"] }
 

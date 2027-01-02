@@ -1,7 +1,7 @@
 //! Whether the process is up, and whether the stores every route needs answered recently.
 //! One background probe does the checking, so a request here never reaches a store.
 use crate::keys::Keys;
-use h4_adapters::{Directory, LiveStore};
+use h4_adapters::{Database, Directory, LiveStore};
 use h4_auth::Identity;
 use h4_core::{Product, ProviderKey};
 use std::{
@@ -9,7 +9,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio_postgres::Config;
 
 const INTERVAL: Duration = Duration::from_secs(1);
 /// Several intervals, so one slow probe does not flap the answer.
@@ -33,7 +32,7 @@ impl Readiness {
 }
 
 /// Probes the authorization database and Redis until the process ends.
-pub fn start(database: Config, redis_url: String, keys: Keys) -> Result<Readiness, &'static str> {
+pub fn start(database: Database, redis_url: String, keys: Keys) -> Result<Readiness, &'static str> {
     let key = ProviderKey::new(Product::Bhive, "h4-readiness").map_err(|_| "invalid probe key")?;
     let readiness = Readiness::default();
     let report = readiness.clone();

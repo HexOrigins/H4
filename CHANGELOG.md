@@ -45,3 +45,11 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
 - Review fix: the update queue holds at most 1024 requests. Tokens are verified and each user limited before a request
   may take a place, so unauthenticated and over-limit requests never wait there. Verifications in progress are capped
   too.
+- Hosted mode (`H4_ENV=hosted`, not deployed): certificate-checked TLS to PostgreSQL and the issuer, Redis by URL, and
+  plain HTTP for a TLS-terminating proxy. The TLS provider is now `aws-lc-rs`, because rustls deprecated `ring`.
+  Checked locally by `scripts/test-ingestion.mjs` with a TLS database, an HTTPS issuer and TCP Redis.
+- Review fixes for hosted mode: idle and half-sent connections are closed after 125 seconds; a plain `redis://` host
+  must start with a letter (a hex number reached a public address); a `rediss://` URL may not carry a fragment; every
+  certificate in the issuer CA file is trusted, not only the first. Tests now cover `sslmode=disable`, an untrusted
+  issuer and a wrong database host name, and concurrent end-to-end runs take turns changing the test cluster's TLS.
+  The idle limit was checked locally with a 3 second value; no automated test waits out 125 seconds.

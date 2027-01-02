@@ -1,10 +1,12 @@
 //! Reads current provider authorization from PostgreSQL through four narrow functions.
 //! The login role needs membership of `h4_authz` and nothing else.
+use crate::database::Database;
 use h4_auth::{Identity, Membership};
 use h4_core::{Product, ProviderKey};
 use std::{collections::HashMap, future::Future, future::poll_fn, str::FromStr, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::{runtime, sync::mpsc, time::timeout};
-use tokio_postgres::{AsyncMessage, Client, Config, NoTls, Row, types::ToSql};
+use tokio_postgres::{AsyncMessage, Client, Connection, NoTls, Row, types::ToSql};
 
 /// Enforced on this side, so a database that stops answering cannot hang the caller.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(3);
@@ -22,7 +24,7 @@ pub(crate) struct Session {
 
 /// Blocking client. Call it off the async runtime. Nothing is cached: every answer is current.
 pub struct Directory {
-    config: Config,
+    database: Database,
     session: Option<Session>,
     runtime: Option<runtime::Runtime>,
 }
@@ -39,8 +41,24 @@ pub(crate) fn run<T>(
         .map_err(|_| DirectoryUnavailable)
 }
 
-pub(crate) async fn connect(config: &Config) -> Result<Session, tokio_postgres::Error> {
-    let (client, mut connection) = config.connect(NoTls).await?;
+pub(crate) async fn connect(database: &Database) -> Result<Session, tokio_postgres::Error> {
+    match &database.tls {
+        Some(tls) => {
+            let (client, connection) = database.config.connect(tls.clone()).await?;
+            Ok(session(client, connection))
+        }
+        None => {
+            let (client, connection) = database.config.connect(NoTls).await?;
+            Ok(session(client, connection))
+        }
+    }
+}
+
+fn session<S, T>(client: Client, mut connection: Connection<S, T>) -> Session
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (send, notices) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(Ok(message)) = poll_fn(|cx| connection.poll_message(cx)).await {
@@ -49,17 +67,18 @@ pub(crate) async fn connect(config: &Config) -> Result<Session, tokio_postgres::
             }
         }
     });
-    Ok(Session { client, notices })
+    Session { client, notices }
 }
 
 impl Directory {
-    /// No TLS: the caller must restrict `config` to a local database.
-    pub fn new(mut config: Config) -> Self {
-        config
+    pub fn new(database: impl Into<Database>) -> Self {
+        let mut database = database.into();
+        database
+            .config
             .connect_timeout(DEADLINE)
             .options("-c statement_timeout=2000");
         Self {
-            config,
+            database,
             session: None,
             runtime: runtime::Builder::new_current_thread()
                 .enable_all()
@@ -73,7 +92,7 @@ impl Directory {
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, DirectoryUnavailable> {
         if self.session.as_ref().is_none_or(|s| s.client.is_closed()) {
-            self.session = Some(run(&self.runtime, connect(&self.config))?);
+            self.session = Some(run(&self.runtime, connect(&self.database))?);
         }
         let session = self.session.as_ref().ok_or(DirectoryUnavailable)?;
         let result = run(&self.runtime, session.client.query(sql, params));

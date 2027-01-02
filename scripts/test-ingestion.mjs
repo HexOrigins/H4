@@ -2,10 +2,10 @@
 // Needs `pnpm install`, `docker compose -f docker/compose.dev.yml up -d --wait postgres`, `cargo build -p h4-server`,
 // and docker, openssl, redis-server and redis-cli on PATH.
 import { spawn, execFileSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes, createHmac, createHash } from "node:crypto";
+import { generateKeyPairSync, randomBytes, createHmac, createHash, sign } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
 import { once } from "node:events";
-import { request } from "node:https";
+import { createServer as createHttpsServer, request } from "node:https";
 import { connect, createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
@@ -147,6 +147,205 @@ const revokeConsent = (schema, user) =>
     `update ${schema}.h4_location_consents set revoked_at = now()
        where user_id = '${user.id}' and revoked_at is null`,
   );
+
+// Hosted mode against stand-ins for the managed services: PostgreSQL with TLS, an HTTPS issuer
+// publishing its own test key, and Redis over TCP.
+let hostedRedis, hostedIssuer;
+const PG_TLS = "/var/lib/postgresql/h4-tls-" + run;
+function certificate(name) {
+  const [key, cert] = [`${dir}/${name}.key`, `${dir}/${name}.pem`];
+  execFileSync(
+    "openssl",
+    [
+      ...["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"],
+      ...["-days", "1", "-subj", "/CN=h4-test", "-keyout", key, "-out", cert],
+      ...["-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE"],
+    ],
+    { stdio: "ignore" },
+  );
+  return { key, cert };
+}
+// TLS is a setting of the whole cluster, so runs take turns, and only the one that turned it on undoes it.
+let tlsLock, tlsChanged;
+async function lockPgTls() {
+  tlsLock = spawn("docker", ["exec", "-i", PG, "psql", "-XqtA", "-U", "h4_admin", "-d", "postgres"], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  tlsLock.stdin.write("select pg_advisory_lock(hashtext('h4-test-tls'));\n\\echo locked\n");
+  let seen = "";
+  const signal = AbortSignal.timeout(120_000);
+  while (!seen.includes("locked")) seen += (await once(tlsLock.stdout, "data", { signal }))[0];
+}
+function resetPgTls() {
+  if (!tlsChanged) return;
+  for (const name of ["ssl", "ssl_cert_file", "ssl_key_file"])
+    psql(`alter system reset ${name}`, "postgres");
+  psql("select pg_reload_conf()", "postgres");
+  execFileSync("docker", ["exec", PG, "rm", "-rf", PG_TLS]);
+}
+async function hosted(nearbyEnv, proxyPort) {
+  const tls = certificate("hosted");
+  await lockPgTls();
+  tlsChanged = true;
+  execFileSync("docker", ["exec", PG, "mkdir", "-p", PG_TLS]);
+  execFileSync("docker", ["cp", tls.cert, `${PG}:${PG_TLS}/server.crt`]);
+  execFileSync("docker", ["cp", tls.key, `${PG}:${PG_TLS}/server.key`]);
+  execFileSync("docker", ["exec", "-u", "root", PG, "chown", "-R", "postgres:postgres", PG_TLS]);
+  execFileSync("docker", ["exec", "-u", "root", PG, "chmod", "600", `${PG_TLS}/server.key`]);
+  psql(`alter system set ssl_cert_file = '${PG_TLS}/server.crt'`, "postgres");
+  psql(`alter system set ssl_key_file = '${PG_TLS}/server.key'`, "postgres");
+  psql("alter system set ssl = on", "postgres");
+  psql("select pg_reload_conf()", "postgres");
+
+  const signing = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwks = {
+    keys: [{ ...signing.publicKey.export({ format: "jwk" }), kid: "hosted", alg: "ES256", use: "sig" }],
+  };
+  const issuerPort = await freePort();
+  const url = `https://127.0.0.1:${issuerPort}`;
+  hostedIssuer = createHttpsServer(
+    { key: readFileSync(tls.key), cert: readFileSync(tls.cert) },
+    (req, res) => {
+      res.writeHead(req.url === "/.well-known/jwks.json" ? 200 : 404);
+      res.end(JSON.stringify(jwks));
+    },
+  );
+  await new Promise((resolve) => hostedIssuer.listen(issuerPort, "127.0.0.1", resolve));
+
+  const redisPort = await freePort();
+  hostedRedis = spawn(
+    "redis-server",
+    [
+      ...["--port", String(redisPort), "--bind", "127.0.0.1"],
+      ...["--save", "", "--appendonly", "no"],
+    ],
+    { cwd: dir, stdio: "ignore" },
+  );
+
+  // A real Auth session, so the database's session check is the real one, re-signed by the test key.
+  const person = await signUp("hosted");
+  grantAll("bhive", person, "hosted-1");
+  const claims = JSON.parse(Buffer.from(person.token.split(".")[1], "base64url"));
+  const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const unsigned = `${part({ alg: "ES256", typ: "JWT", kid: "hosted" })}.${part({
+    ...claims,
+    iss: url,
+    exp: Math.floor(Date.now() / 1000) + 600,
+  })}`;
+  const signature = sign("sha256", Buffer.from(unsigned), {
+    key: signing.privateKey,
+    dsaEncoding: "ieee-p1363",
+  });
+  const token = `${unsigned}.${signature.toString("base64url")}`;
+
+  const port = await freePort();
+  const env = {
+    ...process.env,
+    ...nearbyEnv,
+    H4_ENV: "hosted",
+    H4_ENABLE_INGEST: "1",
+    H4_LISTEN_ADDRESS: "127.0.0.1",
+    H4_PORT: String(port),
+    H4_AUTH_ISSUER: url,
+    H4_ISSUER_CA_FILE: tls.cert,
+    H4_DATABASE_CA_FILE: tls.cert,
+    H4_DATABASE_URL: `postgres://${apiRole}:${apiPassword}@127.0.0.1:${proxyPort}/${db}`,
+    H4_REDIS_URL: `redis://127.0.0.1:${redisPort}`,
+  };
+  const exited = (child) => once(child, "exit", { signal: AbortSignal.timeout(15_000) });
+  // Every refusal below must be about the certificate, not about a Redis that is still starting.
+  for (let i = 0; ; i++) {
+    try {
+      execFileSync("redis-cli", ["-p", String(redisPort), "PING"], { stdio: "ignore" });
+      break;
+    } catch (error) {
+      if (i === 100) throw error;
+      await delay(100);
+    }
+  }
+
+  const untrusted = certificate("untrusted");
+  const refusedDatabase = async (overrides) => {
+    server = spawn("target/debug/h4-server", [], {
+      env: { ...env, ...overrides },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let errors = "";
+    server.stderr.on("data", (chunk) => (errors += chunk));
+    const [code] = await exited(server);
+    assert.notEqual(code, 0);
+    // The revocation listener makes the first database connection.
+    assert.match(errors, /revocation listener unavailable/);
+  };
+  await refusedDatabase({ H4_DATABASE_CA_FILE: untrusted.cert });
+  // The certificate names 127.0.0.1 only.
+  await refusedDatabase({ H4_DATABASE_URL: env.H4_DATABASE_URL.replace("@127.0.0.1:", "@localhost:") });
+  console.log("ok hosted mode refuses an untrusted or wrongly named database certificate");
+
+  const start = async (overrides) => {
+    server = spawn("target/debug/h4-server", [], {
+      env: { ...env, ...overrides },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const [line] = await once(server.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+    assert.equal(line.toString().trim(), `http://127.0.0.1:${port}`);
+    return line.toString().trim();
+  };
+  const stop = async () => {
+    const stopped = exited(server);
+    server.kill("SIGTERM");
+    assert.deepEqual(await stopped, [0, null]);
+  };
+  let origin = await start({ H4_ISSUER_CA_FILE: untrusted.cert });
+  const post = (path, credential, body) =>
+    fetch(origin + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + credential },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8000),
+    });
+  const position = { lat: 26.1224, lng: -80.1373, accuracy_m: 5 };
+  const unverified = await post("/v1/bhive/locations", token, {
+    ...position,
+    observed_at: new Date().toISOString(),
+  });
+  assert.equal(unverified.status, 503);
+  assert.equal((await fetch(origin + "/readyz")).status, 503);
+  await stop();
+  console.log("ok hosted mode trusts no signing keys from an issuer it cannot verify");
+
+  origin = await start({});
+  const ready = Date.now() + 10_000;
+  while ((await fetch(origin + "/readyz")).status !== 200) {
+    assert.ok(Date.now() < ready, "hosted mode never became ready");
+    await delay(200);
+  }
+  const update = await post("/v1/bhive/locations", token, {
+    ...position,
+    observed_at: new Date().toISOString(),
+  });
+  assert.equal(update.status, 200);
+  assert.equal((await update.json()).accepted, true);
+  execFileSync("redis-cli", [
+    ...["-p", String(redisPort), "HSET", "h4:v2:{BHIVE}:epoch", "warm", "0"],
+  ]);
+  const search = await post("/v1/bhive/providers/nearby", productKey.bhive, {
+    lat: 26.1224,
+    lng: -80.1373,
+    radius_m: 500,
+  });
+  assert.equal(search.status, 200);
+  assert.deepEqual((await search.json()).providers, ["hosted-1"]);
+  const connections = psql(
+    `select count(*) filter (where s.ssl), count(*) filter (where not s.ssl)
+     from pg_stat_activity a join pg_stat_ssl s using (pid) where a.datname = '${db}' and a.usename <> 'h4_admin'
+     and a.usename <> '${authRole}'`,
+  ).split("|");
+  assert.ok(Number(connections[0]) > 0);
+  assert.equal(connections[1], "0");
+  await stop();
+  console.log("ok hosted mode: verified TLS to the database and issuer, Redis over TCP");
+}
 
 try {
   // A new container restarts PostgreSQL once; only the final server listens on TCP.
@@ -775,9 +974,13 @@ try {
   assert.deepEqual(await stopped, [0, null]);
   await assert.rejects(health("/healthz"));
   console.log("ok SIGTERM stops the server cleanly");
+
+  await hosted(nearbyEnv, proxyPort);
   console.log("HTTPS ingestion with Supabase Auth passed");
 } finally {
-  for (const child of [server, redis])
+  hostedIssuer?.close();
+  hostedIssuer?.closeAllConnections();
+  for (const child of [server, redis, hostedRedis])
     if (child?.pid && child.exitCode === null && child.signalCode === null) {
       const done = once(child, "exit");
       child.kill();
@@ -791,6 +994,9 @@ try {
     }
   };
   attempt(() => execFileSync("docker", ["rm", "-f", authContainer], { stdio: "ignore" }));
+  attempt(resetPgTls);
+  // Ending the session releases the lock.
+  tlsLock?.stdin.end();
   attempt(() => psql(`drop database if exists ${db} with (force)`, "postgres"));
   attempt(() => psql(`drop role if exists ${apiRole}`, "postgres"));
   attempt(() => psql(`drop role if exists ${authRole}`, "postgres"));

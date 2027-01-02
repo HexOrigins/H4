@@ -14,4 +14,7 @@ h4-core = { path = "../core" }
 h4-geo = { path = "../geo" }
 tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
-redis = { version = "1", default-features = false }
+redis = { version = "1", default-features = false, features = ["tls-rustls", "tls-rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-postgres-rustls = { version = "0.14", features = ["aws-lc-rs"] }
+webpki-roots = "1"
