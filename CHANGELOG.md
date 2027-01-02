@@ -43,4 +43,5 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
 - Open before hosting: one signed-in non-member sending hundreds of requests at once can crowd out providers, and
   adding 500 providers at once stalled revocation processing for about a minute.
 - Review fix: the update queue holds at most 1024 requests. Tokens are verified and each user limited before a request
-  may take a place, so unauthenticated and over-limit requests never wait there.
+  may take a place, so unauthenticated and over-limit requests never wait there. Verifications in progress are capped
+  too.

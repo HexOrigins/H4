@@ -87,9 +87,18 @@ async fn process(
         Body::Slow => LocationError::Timeout,
         Body::TooLarge => LocationError::TooLarge,
     })?;
-    let identity = tokio::task::spawn_blocking(move || gate.admit(&token))
-        .await
-        .map_err(|_| LocationError::Unavailable)??;
+    // Bounded apart from the update queue, because a slow signing-key fetch holds every verification.
+    // The task keeps its place even if the caller leaves.
+    static ADMITTING: Semaphore = Semaphore::const_new(MAX_QUEUED_UPDATES);
+    let place = ADMITTING
+        .try_acquire()
+        .map_err(|_| LocationError::Unavailable)?;
+    let identity = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        gate.admit(&token)
+    })
+    .await
+    .map_err(|_| LocationError::Unavailable)??;
     // Providers report at the same moments, so updates queue briefly; a longer wait is overload.
     static QUEUE: Semaphore = Semaphore::const_new(MAX_QUEUED_UPDATES);
     let _place = QUEUE

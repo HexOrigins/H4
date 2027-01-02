@@ -55,7 +55,8 @@ matches the body. Authentication failures return 401, denied membership 403,
 invalid observations 422, query strings 400, slow bodies 408, oversized bodies 413, unsupported content 415,
 throttling 429 with Retry-After, and busy or unavailable storage 503.
 
-The local process handles one update at a time. Up to 1024 others wait up to a second; beyond either, 503.
+The local process handles one update at a time. Up to 1024 others wait up to a second; beyond either, 503. At most
+1024 tokens are being verified at once.
 Before a request takes a place, its token is verified and its user limited to ten requests at once, then one a
 second.
 Each provider may send five updates at once, then one a second. Apps should add a little
