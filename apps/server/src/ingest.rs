@@ -60,8 +60,31 @@ impl Service {
         ) {
             Ok(Outcome::Accepted) => Ok(true),
             Ok(Outcome::NotNewer) => Ok(false),
-            Err(Error::Unavailable) => Err(LocationError::Unavailable),
-            _ => Err(LocationError::InvalidObservation),
+            // Taken before the current Redis epoch, or already too old to be shown.
+            Ok(Outcome::Expired) => Err(LocationError::InvalidObservation),
+            Err(error) => Err(refusal(&error)),
         }
     }
+}
+
+/// Only a fault in the observation is the caller's; anything else is worth retrying.
+fn refusal(error: &Error) -> LocationError {
+    match error {
+        Error::Rejected(_) | Error::Implausible | Error::UnsupportedLatitude => {
+            LocationError::InvalidObservation
+        }
+        _ => LocationError::Unavailable,
+    }
+}
+
+#[test]
+fn a_store_fault_is_not_blamed_on_the_observation() {
+    for error in [
+        Error::Unavailable,
+        Error::EvictionEnabled,
+        Error::InvalidTtl,
+    ] {
+        assert_eq!(refusal(&error).status(), 503);
+    }
+    assert_eq!(refusal(&Error::Implausible).status(), 422);
 }
