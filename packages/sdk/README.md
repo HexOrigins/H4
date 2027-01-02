@@ -2,7 +2,13 @@
 
 Typed client for the H4 API. It adds no business rules and has two calls: location ingestion and, for product
 backends, who is nearby.
-The package is private and not published; it ships TypeScript source.
+It is not on a package registry. From v0.3.0, releases attach a tarball that holds the client and its types:
+
+```sh
+npm install https://github.com/HexOrigins/H4/releases/download/v0.3.0/h4-sdk-0.3.0.tgz
+```
+
+Maintainers build it with `node scripts/pack-sdk.mjs <version>`, which writes it to `dist/`.
 
 ```ts
 import { sendLocation } from "@h4/sdk";
@@ -21,6 +27,14 @@ else result.error; // "forbidden", "throttled", ... with result.requestId for su
 Send only those four location fields; the server refuses any other. Every contract status resolves. The
 call rejects on a network failure, a timeout (10 seconds unless you pass `signal`), a redirect, or an answer the contract
 does not describe (`UnexpectedResponseError`). It does not retry. Wait `retryAfterSeconds` after `throttled`.
+
+## How often to report
+
+A provider on duty must send a position **at least every 30 seconds**; positions expire after 60. Send one every few
+seconds (4 is planned for the pilot), and add a little random delay so many phones do not report at the same instant. A server
+answers 429 above one update a second per provider. After a rejected call or `unavailable`, send the newest position
+next time instead of queueing old ones. While the live store is warming up after a restart, searches answer
+`unavailable` for up to a minute.
 
 ## From a product backend
 

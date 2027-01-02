@@ -62,3 +62,6 @@ The v0.1.0 and v0.2.0 pre-releases were made before the public repository, so th
   that attack and failed before the change.
 - Container image for hosted mode (`Dockerfile`), carrying the public Supabase database certificate authority.
   Built locally; not yet deployed.
+- Client package: `node scripts/pack-sdk.mjs <version>` builds one installable tarball of the TypeScript SDK and
+  contract, and the SDK README states the 30 second reporting requirement. Local: installed into an empty project,
+  imported and type-checked. Not yet attached to a release.
